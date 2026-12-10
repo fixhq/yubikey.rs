@@ -1,0 +1,40 @@
+# cargo-deny policy: licenses, crate bans and crate sources.
+# Run with: cargo deny --locked check bans licenses sources
+# Security advisories are checked separately by `cargo audit`
+# (.github/workflows/security_audit.yml).
+
+[graph]
+# Check every optional dependency, not only the default feature set.
+all-features = true
+
+[licenses]
+version = 2
+# Fail closed: a crate whose license expression cannot be satisfied from this
+# list is rejected. GPL, AGPL and LGPL are deliberately absent.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+]
+confidence-threshold = 0.93
+
+# Exceptions are scoped to one crate each, with the reason.
+[[licenses.exceptions]]
+# Build-time only (a dependency of proc-macro2): its Unicode data tables are
+# under the permissive Unicode-3.0 license in addition to MIT OR Apache-2.0.
+crate = "unicode-ident"
+allow = ["Unicode-3.0"]
+
+[bans]
+# Duplicate versions cost build time but are not a policy violation.
+multiple-versions = "warn"
+# Every dependency must state a version requirement.
+wildcards = "deny"
+
+[sources]
+# crates.io only: no alternative registries and no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

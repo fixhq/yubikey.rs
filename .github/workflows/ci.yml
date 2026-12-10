@@ -70,3 +70,18 @@ jobs:
         run: rustup toolchain install --no-self-update
       - run: sudo apt-get install libpcsclite-dev
       - run: cargo clippy --locked --all --all-features -- -D warnings
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Rust toolchain
+        # No arguments: installs the exact version and components named in
+        # rust-toolchain.toml, the single place the compiler is pinned.
+        run: rustup toolchain install --no-self-update
+      - name: Install cargo deny
+        # Exact version, built with the dependency versions its authors tested.
+        # Bumped by hand.
+        run: cargo install --locked cargo-deny --version 0.22.3
+      - name: Check licenses, bans and sources (policy in deny.toml)
+        run: cargo deny --locked check bans licenses sources
