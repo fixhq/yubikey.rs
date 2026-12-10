@@ -111,15 +111,16 @@ impl Config {
         let mut config = Self::default();
 
         if let Ok(item) = admin_data.get_item(TAG_ADMIN_FLAGS_1) {
-            if item.is_empty() {
-                error!("empty response for admin flags metadata item! ignoring");
-            } else {
-                if item[0] & ADMIN_FLAGS_1_PUK_BLOCKED != 0 {
-                    config.puk_blocked = true;
-                }
+            match item.first() {
+                None => error!("empty response for admin flags metadata item! ignoring"),
+                Some(&flags) => {
+                    if flags & ADMIN_FLAGS_1_PUK_BLOCKED != 0 {
+                        config.puk_blocked = true;
+                    }
 
-                if item[0] & ADMIN_FLAGS_1_PROTECTED_MGM != 0 {
-                    config.mgm_type = MgmType::Protected;
+                    if flags & ADMIN_FLAGS_1_PROTECTED_MGM != 0 {
+                        config.mgm_type = MgmType::Protected;
+                    }
                 }
             }
         }
@@ -133,16 +134,17 @@ impl Config {
         }
 
         if let Ok(item) = admin_data.get_item(TAG_ADMIN_TIMESTAMP) {
-            if item.len() != CB_ADMIN_TIMESTAMP {
-                error!("pin timestamp in admin metadata is an invalid size");
-            } else {
-                // Little-endian, as yubico-piv-tool stores it (and as
-                // `YubiKey::set_pin_last_changed` writes it).
-                let pin_last_changed = u32::from_le_bytes([item[0], item[1], item[2], item[3]]);
+            // Four bytes, little-endian, as yubico-piv-tool stores it (and
+            // as `YubiKey::set_pin_last_changed` writes it).
+            match <[u8; CB_ADMIN_TIMESTAMP]>::try_from(item) {
+                Err(_) => error!("pin timestamp in admin metadata is an invalid size"),
+                Ok(bytes) => {
+                    let pin_last_changed = u32::from_le_bytes(bytes);
 
-                if pin_last_changed != 0 {
-                    config.pin_last_changed =
-                        Some(UNIX_EPOCH + Duration::from_secs(pin_last_changed as u64));
+                    if pin_last_changed != 0 {
+                        config.pin_last_changed = UNIX_EPOCH
+                            .checked_add(Duration::from_secs(u64::from(pin_last_changed)));
+                    }
                 }
             }
         }
@@ -151,10 +153,15 @@ impl Config {
             config.protected_data_available = !protected_data.is_empty();
 
             if let Ok(item) = protected_data.get_item(TAG_PROTECTED_FLAGS_1) {
-                if item.is_empty() {
-                    error!("empty response for protected flags metadata item! ignoring");
-                } else if item[0] & PROTECTED_FLAGS_1_PUK_NOBLOCK != 0 {
-                    config.puk_noblock_on_upgrade = true;
+                match item.first() {
+                    None => {
+                        error!("empty response for protected flags metadata item! ignoring")
+                    }
+                    Some(&flags) => {
+                        if flags & PROTECTED_FLAGS_1_PUK_NOBLOCK != 0 {
+                            config.puk_noblock_on_upgrade = true;
+                        }
+                    }
                 }
             }
 

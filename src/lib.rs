@@ -7,8 +7,10 @@
 // Cargo.toml under `[workspace.lints]`; the ones here apply to the library only.
 #![warn(clippy::mod_module_files)]
 // Library code handles data from a device and must return an error, never
-// panic. These lints are denied for the library itself; its unit tests may
-// use `unwrap`, `expect` and friends freely, hence `not(test)`.
+// panic. So the shortcuts that panic are denied: `unwrap` and friends,
+// indexing and slicing (use `get`, patterns or iterators), and arithmetic
+// that can overflow (use the checked forms). The lints apply to the library
+// itself; its unit tests may use all of these freely, hence `not(test)`.
 #![cfg_attr(
     not(test),
     deny(
@@ -17,7 +19,9 @@
         clippy::panic,
         clippy::unreachable,
         clippy::todo,
-        clippy::unimplemented
+        clippy::unimplemented,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
     )
 )]
 

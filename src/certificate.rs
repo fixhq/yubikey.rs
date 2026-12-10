@@ -303,12 +303,16 @@ pub(crate) fn certificate_object(der: &[u8], certinfo: CertInfo) -> Result<Vec<u
     }
 
     let mut buf = vec![0u8; CB_OBJ_MAX];
-    let mut offset = Tlv::write(&mut buf, TAG_CERT, der)?;
 
-    offset += Tlv::write(&mut buf[offset..], TAG_CERT_COMPRESS, &[certinfo.into()])?;
-    offset += Tlv::write(&mut buf[offset..], TAG_CERT_LRC, &[])?;
+    let written = {
+        let mut writer = TlvWriter::new(&mut buf);
+        writer.write(TAG_CERT, der)?;
+        writer.write(TAG_CERT_COMPRESS, &[certinfo.into()])?;
+        writer.write(TAG_CERT_LRC, &[])?;
+        writer.len()
+    };
 
-    buf.truncate(offset);
+    buf.truncate(written);
     Ok(buf)
 }
 
@@ -516,8 +520,15 @@ pub mod yubikey_signer {
             };
             let t = t.to_der()?;
 
-            let ps = vec![0xff; em_len - t.len() - 3];
-            assert!(ps.len() >= 8, "spec violation");
+            // The padding fills what the three fixed bytes and the digest
+            // information leave free, and the standard requires at least
+            // eight bytes of it.
+            let ps_len = em_len
+                .checked_sub(t.len())
+                .and_then(|free| free.checked_sub(3))
+                .filter(|&ps_len| ps_len >= 8)
+                .ok_or(Error::SizeError)?;
+            let ps = vec![0xff; ps_len];
 
             let mut out = Vec::with_capacity(em_len);
             out.write(&[0x00, 0x01]).map_err(|_| Error::MemoryError)?;
@@ -770,6 +781,36 @@ mod tests {
     fn ed25519_signs_the_message_itself() {
         let prepared = <ed25519_dalek::SigningKey as KeyType>::prepare(MESSAGE).expect("prepare");
         assert_eq!(prepared, MESSAGE);
+    }
+
+    /// RSA signs a PKCS#1 v1.5 encoded block the size of the modulus:
+    /// 00 01, padding of ff, 00, then the SHA-256 digest information.
+    #[test]
+    fn rsa_signs_a_pkcs1_encoded_digest() {
+        use super::yubikey_signer::{Rsa2048, Rsa4096, YubiRsa};
+
+        // DER prefix of a SHA-256 `DigestInfo`, before the 32-byte digest.
+        const SHA256_PREFIX: [u8; 19] = [
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x01, 0x05, 0x00, 0x04, 0x20,
+        ];
+
+        let mut digest_info = SHA256_PREFIX.to_vec();
+        digest_info.extend_from_slice(&Sha256::digest(MESSAGE));
+
+        for (block, len) in [
+            (<YubiRsa<Rsa2048> as KeyType>::prepare(MESSAGE), 256),
+            (<YubiRsa<Rsa4096> as KeyType>::prepare(MESSAGE), 512),
+        ] {
+            let block = block.expect("prepare");
+            let padding = len - 3 - digest_info.len();
+
+            assert_eq!(block.len(), len);
+            assert_eq!(&block[..2], &[0x00, 0x01]);
+            assert!(block[2..2 + padding].iter().all(|&byte| byte == 0xff));
+            assert_eq!(block[2 + padding], 0x00);
+            assert_eq!(&block[3 + padding..], &digest_info[..]);
+        }
     }
 
     #[test]

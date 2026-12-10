@@ -39,7 +39,7 @@ use crate::{
     mgm::MgmKey,
     piv,
     reader::{Context, Reader},
-    serialization::Tlv,
+    serialization::{Tlv, TlvWriter},
     transaction::{Connection, Transaction, check_pin_length},
 };
 use cipher::common::getrandom::SysRng;
@@ -122,12 +122,14 @@ impl TryFrom<&[u8]> for Serial {
     type Error = Error;
 
     fn try_from(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > 4 {
-            return Err(Error::SizeError);
-        }
-
+        // Up to four bytes, big-endian, padded on the left.
         let mut arr = [0u8; 4];
-        arr[(4 - bytes.len())..].copy_from_slice(bytes);
+        let padding = arr.len().checked_sub(bytes.len()).ok_or(Error::SizeError)?;
+
+        arr.get_mut(padding..)
+            .ok_or(Error::SizeError)?
+            .copy_from_slice(bytes);
+
         Ok(Self(u32::from_be_bytes(arr)))
     }
 }
@@ -534,19 +536,17 @@ impl YubiKey {
             .map_err(|_| Error::GenericError)?;
 
         let mut fields = [0u8; 2 * (2 + MAX_AUTH_BLOCK)];
-        let mut fields_len = Tlv::write(&mut fields, TAG_AUTH_WITNESS, &decrypted_witness)?;
-        fields_len += Tlv::write(
-            &mut fields[fields_len..],
-            TAG_AUTH_CHALLENGE,
-            &host_challenge,
-        )?;
+        let mut fields = TlvWriter::new(&mut fields);
+        fields.write(TAG_AUTH_WITNESS, &decrypted_witness)?;
+        fields.write(TAG_AUTH_CHALLENGE, &host_challenge)?;
 
-        let mut data = [0u8; 2 + 2 * (2 + MAX_AUTH_BLOCK)];
-        let data_len = Tlv::write(&mut data, TAG_DYN_AUTH, &fields[..fields_len])?;
+        let mut request = [0u8; 2 + 2 * (2 + MAX_AUTH_BLOCK)];
+        let mut request = TlvWriter::new(&mut request);
+        request.write(TAG_DYN_AUTH, fields.written())?;
 
         let authentication = Apdu::new(Ins::Authenticate)
             .params(mgm_key.algorithm_id().into(), KEY_CARDMGM)
-            .data(&data[..data_len])?
+            .data(request.written())?
             .transmit(&txn, 261)?;
 
         if !authentication.is_success() {

@@ -30,15 +30,6 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-// This module takes apart and builds the byte strings exchanged with the
-// device. It must never panic on what a device sends, so indexing and
-// unchecked arithmetic are not allowed in it: every access is a checked one.
-// (The unit tests below are exempt.)
-#![cfg_attr(
-    not(test),
-    deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)
-)]
-
 use crate::{Buffer, Error, ObjectId, Result};
 
 pub const OBJ_DISCOVERY: u32 = 0x7e;
@@ -152,7 +143,6 @@ impl<'a> TlvWriter<'a> {
     }
 
     /// Number of bytes written so far.
-    #[cfg(any(test, feature = "untested"))]
     pub(crate) fn len(&self) -> usize {
         self.len
     }

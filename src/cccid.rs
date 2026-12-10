@@ -108,7 +108,9 @@ impl CccId {
     #[cfg(feature = "untested")]
     pub fn set(&self, yubikey: &mut YubiKey) -> Result<()> {
         let mut buf = CCC_TMPL.to_vec();
-        buf[0..self.0.len()].copy_from_slice(&self.0);
+        buf.get_mut(..self.0.len())
+            .ok_or(Error::SizeError)?
+            .copy_from_slice(&self.0);
 
         let txn = yubikey.begin_transaction()?;
         txn.save_object(OBJ_CAPABILITY, &buf)

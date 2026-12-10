@@ -72,6 +72,9 @@ impl MsContainer {
     /// Container name length in UTF-16 chars.
     const NAME_LEN: usize = 40;
 
+    /// Container name length in bytes.
+    const NAME_BYTES: usize = 2 * Self::NAME_LEN;
+
     /// Container record length: 27 = 80 + 1 + 1 + 2 + 1 + 1 + 1 + 20
     const REC_LEN: usize = (2 * Self::NAME_LEN) + 27;
 
@@ -124,61 +127,74 @@ impl MsContainer {
 
     /// Write MS Container Map records.
     pub fn write_mscmap(yubikey: &mut YubiKey, containers: &[Self]) -> Result<()> {
-        let n_containers = containers.len();
-        let data_len = n_containers * Self::REC_LEN;
-
         let txn = yubikey.begin_transaction()?;
 
-        if n_containers == 0 {
+        if containers.is_empty() {
             return txn.save_object(OBJ_MSCMAP, &[]);
         }
 
+        let data_len = containers
+            .len()
+            .checked_mul(Self::REC_LEN)
+            .ok_or(Error::SizeError)?;
+
         let mut buf = [0u8; CB_OBJ_MAX];
-        let offset = Tlv::write_as(&mut buf, TAG_MSCMAP, data_len, |buf| {
-            let (chunks, _) = buf.as_chunks_mut::<{ Self::REC_LEN }>();
-            for (chunk, container) in chunks.iter_mut().zip(containers) {
-                *chunk = container.to_bytes();
+        let mut object = TlvWriter::new(&mut buf);
+
+        object.write_as(TAG_MSCMAP, data_len, |records| {
+            let (records, _) = records.as_chunks_mut::<{ Self::REC_LEN }>();
+            for (record, container) in records.iter_mut().zip(containers) {
+                *record = container.to_bytes();
             }
             Ok(())
         })?;
 
-        txn.save_object(OBJ_MSCMAP, &buf[..offset])
+        txn.save_object(OBJ_MSCMAP, object.written())
     }
 
     /// Parse a container record from a byte slice.
     pub fn new(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != Self::REC_LEN {
+        // A record is the name followed by the fixed fields, and nothing else.
+        let layout = <&[u8; Self::REC_LEN]>::try_from(bytes)
+            .ok()
+            .and_then(|record| record.split_first_chunk::<{ Self::NAME_BYTES }>());
+
+        let Some((
+            name_bytes,
+            &[
+                slot,
+                key_spec,
+                key_size_low,
+                key_size_high,
+                flags,
+                pin_id,
+                associated_echd_container,
+                ref cert_fingerprint @ ..,
+            ],
+        )) = layout
+        else {
             error!(
                 "couldn't parse PIV container: expected {}-bytes, got {}-bytes",
                 Self::REC_LEN,
                 bytes.len()
             );
             return Err(Error::ParseError);
-        }
+        };
 
         let mut name = [0u16; Self::NAME_LEN];
-        let name_bytes_len = Self::NAME_LEN * 2;
-
-        let (name_chunks, _) = bytes[..name_bytes_len].as_chunks::<2>();
-        for (unit, chunk) in name.iter_mut().zip(name_chunks) {
+        for (unit, chunk) in name.iter_mut().zip(name_bytes.as_chunks::<2>().0) {
             *unit = u16::from_le_bytes(*chunk);
         }
 
-        let mut cert_fingerprint = [0u8; 20];
-        cert_fingerprint.copy_from_slice(&bytes[(bytes.len() - 20)..]);
-
         Ok(Self {
             name,
-            slot: bytes[name_bytes_len].try_into()?,
-            key_spec: bytes[name_bytes_len + 1],
-            key_size_bits: u16::from_le_bytes([
-                bytes[name_bytes_len + 2],
-                bytes[name_bytes_len + 3],
-            ]),
-            flags: bytes[name_bytes_len + 4],
-            pin_id: bytes[name_bytes_len + 5],
-            associated_echd_container: bytes[name_bytes_len + 6],
-            cert_fingerprint,
+            slot: slot.try_into()?,
+            key_spec,
+            key_size_bits: u16::from_le_bytes([key_size_low, key_size_high]),
+            flags,
+            pin_id,
+            associated_echd_container,
+            cert_fingerprint: cert_fingerprint.try_into().map_err(|_| Error::ParseError)?,
         })
     }
 
@@ -189,20 +205,32 @@ impl MsContainer {
 
     /// Serialize a container record.
     pub fn to_bytes(&self) -> [u8; Self::REC_LEN] {
+        let [key_size_low, key_size_high] = self.key_size_bits.to_le_bytes();
+
+        // The fields in the order they are stored, after the name.
+        let fields = [
+            self.slot.into(),
+            self.key_spec,
+            key_size_low,
+            key_size_high,
+            self.flags,
+            self.pin_id,
+            self.associated_echd_container,
+        ];
+
+        let content = self
+            .name
+            .iter()
+            .flat_map(|unit| unit.to_le_bytes())
+            .chain(fields)
+            .chain(self.cert_fingerprint);
+
+        // Filled by pairing bytes up rather than by index. The pieces add up
+        // to exactly `REC_LEN`, which the round-trip test checks.
         let mut bytes = [0u8; Self::REC_LEN];
-        let (name, fields) = bytes.split_at_mut(2 * Self::NAME_LEN);
-
-        for (chunk, unit) in name.as_chunks_mut::<2>().0.iter_mut().zip(&self.name) {
-            *chunk = unit.to_le_bytes();
+        for (to, from) in bytes.iter_mut().zip(content) {
+            *to = from;
         }
-
-        fields[0] = self.slot.into();
-        fields[1] = self.key_spec;
-        fields[2..4].copy_from_slice(&self.key_size_bits.to_le_bytes());
-        fields[4] = self.flags;
-        fields[5] = self.pin_id;
-        fields[6] = self.associated_echd_container;
-        fields[7..].copy_from_slice(&self.cert_fingerprint);
 
         bytes
     }

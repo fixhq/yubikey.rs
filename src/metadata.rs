@@ -134,9 +134,10 @@ impl<T: MetadataType> Metadata<T> {
         }
 
         let mut buf = Zeroizing::new(vec![0u8; CB_OBJ_MAX]);
-        let len = Tlv::write(&mut buf, T::tag(), &self.inner)?;
+        let mut object = TlvWriter::new(&mut buf);
+        object.write(T::tag(), &self.inner)?;
 
-        txn.save_object(T::obj_id(), &buf[..len])
+        txn.save_object(T::obj_id(), object.written())
     }
 
     /// Delete metadata
@@ -217,15 +218,14 @@ const ITEMS_MAX: usize = CB_OBJ_MAX - CB_OBJ_TAG_MAX;
 /// metadata that could not be written is refused when it is built.
 fn append_item(buffer: &mut Vec<u8>, tag: u8, value: &[u8]) -> Result<()> {
     let start = buffer.len();
-    let end = start + 1 + get_length_size(value.len()) + value.len();
-
-    if end > ITEMS_MAX {
-        return Err(Error::SizeError);
-    }
+    let end = tlv_size(value.len())
+        .and_then(|item| start.checked_add(item))
+        .filter(|&end| end <= ITEMS_MAX)
+        .ok_or(Error::SizeError)?;
 
     // Within the reserved capacity, so this does not reallocate.
     buffer.resize(end, 0);
-    Tlv::write(&mut buffer[start..], tag, value)?;
+    Tlv::write(buffer.get_mut(start..).ok_or(Error::SizeError)?, tag, value)?;
 
     Ok(())
 }

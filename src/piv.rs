@@ -42,13 +42,6 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-// Device data is parsed and requests are built here, so indexing and unchecked
-// arithmetic are not allowed. (The unit tests are exempt.)
-#![cfg_attr(
-    not(test),
-    deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)
-)]
-
 use crate::{
     Buffer, ObjectId,
     apdu::{Ins, StatusWords},

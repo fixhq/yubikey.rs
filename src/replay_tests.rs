@@ -664,6 +664,22 @@ fn promised_data_that_never_comes_is_an_error() {
     card.assert_finished();
 }
 
+/// Reading an `msroots` file fetches one object at a time and stops at the
+/// chunk marked "end": the four other objects are not requested.
+#[cfg(feature = "untested")]
+#[test]
+fn msroots_read_stops_at_the_end_chunk() {
+    let card = piv_card().expect("00 cb 3f ff 05 5c 03 5f ff 11", "53 05 82 03 aa bb cc 9000");
+    let mut yubikey = YubiKey::replaying(&card);
+
+    let file = crate::MsRoots::read(&mut yubikey)
+        .expect("read")
+        .expect("a file is stored");
+
+    assert_eq!(file.as_ref(), [0xaa, 0xbb, 0xcc]);
+    card.assert_finished();
+}
+
 // --- The scripted card itself ---
 //
 // The tests above are only worth something if a deviation from the script

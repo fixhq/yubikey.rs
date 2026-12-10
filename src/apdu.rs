@@ -130,7 +130,7 @@ impl Apdu {
 
     /// Serialize this APDU as a self-zeroizing byte buffer
     pub fn to_bytes(&self) -> Buffer {
-        let mut bytes = Vec::with_capacity(5 + self.data.len());
+        let mut bytes = Vec::with_capacity(self.data.len().saturating_add(5));
         bytes.push(self.cla);
         bytes.push(self.ins.code());
         bytes.push(self.p1);
@@ -375,18 +375,18 @@ impl Drop for Response {
 
 impl From<Vec<u8>> for Response {
     fn from(mut bytes: Vec<u8>) -> Self {
-        if bytes.len() < 2 {
+        // The last two bytes are the status words; a reply too short to
+        // hold them has none.
+        let Some((data, &status)) = bytes.split_last_chunk::<2>() else {
             return Response {
                 status_words: StatusWords::None,
                 data: bytes,
             };
-        }
+        };
 
-        let sw = StatusWords::from(
-            ((bytes[bytes.len() - 2] as u16) << 8) | (bytes[bytes.len() - 1] as u16),
-        );
+        let sw = StatusWords::from(u16::from_be_bytes(status));
 
-        let len = bytes.len() - 2;
+        let len = data.len();
         bytes.truncate(len);
 
         Response {

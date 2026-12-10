@@ -1,13 +1,5 @@
 //! YubiKey PC/SC transactions
 
-// The command layer handles lengths and data that come from the device, so
-// indexing and unchecked arithmetic are not allowed in it. (The unit tests
-// and the scripted card at the end of the file are exempt.)
-#![cfg_attr(
-    not(test),
-    deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)
-)]
-
 use crate::{
     Buffer, ObjectId,
     apdu::Response,

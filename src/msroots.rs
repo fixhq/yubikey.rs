@@ -37,13 +37,22 @@ use crate::{
 };
 
 const OBJ_MSROOTS1: u32 = 0x005f_ff11;
-#[allow(dead_code)]
 const OBJ_MSROOTS2: u32 = 0x005f_ff12;
-#[allow(dead_code)]
 const OBJ_MSROOTS3: u32 = 0x005f_ff13;
-#[allow(dead_code)]
 const OBJ_MSROOTS4: u32 = 0x005f_ff14;
 const OBJ_MSROOTS5: u32 = 0x005f_ff15;
+
+/// The objects an `msroots` file is spread over, in order.
+const OBJECTS: [u32; 5] = [
+    OBJ_MSROOTS1,
+    OBJ_MSROOTS2,
+    OBJ_MSROOTS3,
+    OBJ_MSROOTS4,
+    OBJ_MSROOTS5,
+];
+
+/// Most file content one object holds.
+const CHUNK: usize = CB_OBJ_MAX - CB_OBJ_TAG_MAX;
 
 const TAG_MSROOTS_END: u8 = 0x82;
 const TAG_MSROOTS_MID: u8 = 0x83;
@@ -72,7 +81,8 @@ impl MsRoots {
         let txn = yubikey.begin_transaction()?;
 
         // The file is spread over up to five objects, read in order.
-        Self::assemble((OBJ_MSROOTS1..=OBJ_MSROOTS5).map(|object_id| txn.fetch_object(object_id)))
+        // Fetched one at a time: reading stops at the end chunk.
+        Self::assemble(OBJECTS.iter().map(|&object_id| txn.fetch_object(object_id)))
     }
 
     /// Joins the chunks of an `msroots` file.
@@ -125,51 +135,47 @@ impl MsRoots {
 
     /// Write `msroots` file to YubiKey
     pub fn write(&self, yubikey: &mut YubiKey) -> Result<()> {
-        let mut buf = [0u8; CB_OBJ_MAX];
-        let mut offset: usize;
-        let mut data_offset: usize = 0;
-        let mut data_chunk: usize;
-        let data = &self.0;
-        let data_len = data.len();
-
         let txn = yubikey.begin_transaction()?;
 
-        if data_len == 0 {
+        if self.0.is_empty() {
             return txn.save_object(OBJ_MSROOTS1, &[]);
         }
 
-        // Calculate number of objects required to store blob
-        let n_objs: usize = (data_len / (CB_OBJ_MAX - CB_OBJ_TAG_MAX)) + 1;
+        let mut buf = [0u8; CB_OBJ_MAX];
 
-        if n_objs > 5 {
-            return Err(Error::SizeError);
-        }
-
-        for i in 0..n_objs {
-            offset = 0;
-
-            data_chunk = if CB_OBJ_MAX - CB_OBJ_TAG_MAX < data_len - data_offset {
-                CB_OBJ_MAX - CB_OBJ_TAG_MAX
-            } else {
-                data_len - data_offset
-            };
-
-            offset += Tlv::write(
-                &mut buf,
-                if i == n_objs - 1 {
-                    TAG_MSROOTS_END
-                } else {
-                    TAG_MSROOTS_MID
-                },
-                &data[data_offset..(data_offset + data_chunk)],
-            )?;
-
-            txn.save_object(OBJ_MSROOTS1 + i as u32, &buf[..offset])?;
-
-            data_offset += data_chunk;
+        for ((tag, piece), object_id) in Self::pieces(&self.0)?.into_iter().zip(OBJECTS) {
+            let mut object = TlvWriter::new(&mut buf);
+            object.write(tag, piece)?;
+            txn.save_object(object_id, object.written())?;
         }
 
         Ok(())
+    }
+
+    /// Splits file content into the tagged pieces that go into the objects:
+    /// "more follows" for every piece but the last, "end" for the last.
+    ///
+    /// Content that fills its last object exactly is followed by an empty end
+    /// piece, as yubico-piv-tool writes it. Content that needs more objects
+    /// than there are is [`Error::SizeError`].
+    fn pieces(data: &[u8]) -> Result<Vec<(u8, &[u8])>> {
+        let mut pieces: Vec<&[u8]> = data.chunks(CHUNK).collect();
+
+        if data.len().is_multiple_of(CHUNK) {
+            pieces.push(&[]);
+        }
+
+        if pieces.len() > OBJECTS.len() {
+            return Err(Error::SizeError);
+        }
+
+        let (end, more) = pieces.split_last().ok_or(Error::SizeError)?;
+
+        Ok(more
+            .iter()
+            .map(|piece| (TAG_MSROOTS_MID, *piece))
+            .chain([(TAG_MSROOTS_END, *end)])
+            .collect())
     }
 }
 
@@ -192,6 +198,54 @@ mod tests {
 
     fn assemble(objects: Vec<Result<Buffer>>) -> Result<Option<Vec<u8>>> {
         MsRoots::assemble(objects).map(|file| file.map(|file| file.as_ref().to_vec()))
+    }
+
+    /// Writes `data` as its pieces and reads them back.
+    fn round_trip(data: &[u8]) -> (usize, Result<Option<Vec<u8>>>) {
+        let pieces = MsRoots::pieces(data).expect("fits");
+        let objects = pieces
+            .iter()
+            .map(|&(tag, piece)| {
+                let mut object = vec![0u8; piece.len() + 4];
+                let len = crate::serialization::Tlv::write(&mut object, tag, piece).expect("fits");
+                object.truncate(len);
+                Ok(Buffer::new(object))
+            })
+            .collect();
+
+        (pieces.len(), assemble(objects))
+    }
+
+    #[test]
+    fn content_is_split_into_pieces_that_read_back() {
+        use super::CHUNK;
+
+        // (content length, number of objects it takes)
+        for (len, objects) in [
+            (1, 1),
+            (CHUNK - 1, 1),
+            // Filling an object exactly adds an empty end piece.
+            (CHUNK, 2),
+            (CHUNK + 1, 2),
+            (4 * CHUNK + 7, 5),
+            (5 * CHUNK - 1, 5),
+        ] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let (count, read_back) = round_trip(&data);
+
+            assert_eq!(count, objects, "{len} bytes");
+            assert_eq!(read_back, Ok(Some(data)), "{len} bytes");
+        }
+    }
+
+    #[test]
+    fn content_too_large_for_five_objects_is_refused() {
+        use super::CHUNK;
+
+        assert_eq!(
+            MsRoots::pieces(&vec![0u8; 5 * CHUNK]).err(),
+            Some(Error::SizeError)
+        );
     }
 
     const MORE: u8 = 0x83;
