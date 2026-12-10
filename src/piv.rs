@@ -1168,119 +1168,71 @@ impl SlotMetadata {
 impl TryFrom<Buffer> for SlotMetadata {
     type Error = Error;
 
+    /// Parses the reply to `GET METADATA`: a sequence of TLV fields.
+    ///
+    /// The whole buffer must be well-formed fields, and each known field must
+    /// have the size its meaning requires; otherwise the result is
+    /// [`Error::ParseError`]. Fields with tags this library does not know are
+    /// skipped, since newer firmware adds some.
     fn try_from(buf: Buffer) -> Result<Self> {
-        use nom::{
-            Parser,
-            combinator::{eof, map_res},
-            multi::fold_many1,
-            number::complete::u8,
+        let mut metadata = SlotMetadata {
+            algorithm: SlotAlgorithmId::PinPuk,
+            policy: None,
+            origin: None,
+            public: None,
+            default: None,
+            retries: None,
         };
 
-        let out = fold_many1(
-            |input| Tlv::parse(input).map_err(|_| nom::Err::Error(())),
-            || {
-                Ok(SlotMetadata {
-                    algorithm: SlotAlgorithmId::PinPuk,
-                    policy: None,
-                    origin: None,
-                    public: None,
-                    default: None,
-                    retries: None,
-                })
-            },
-            |acc: Result<SlotMetadata>, tlv| match acc {
-                Ok(mut metadata) => match tlv.tag {
-                    1 => {
-                        // Use `first()` so an empty TLV value returns an error
-                        // rather than panicking on the index.
-                        let &b = tlv.value.first().ok_or(Error::ParseError)?;
-                        metadata.algorithm = SlotAlgorithmId::try_from(b)?;
-                        Ok(metadata)
-                    }
-                    2 => {
-                        fn policy_parser(
-                            i: &[u8],
-                        ) -> nom::IResult<&[u8], (PinPolicy, TouchPolicy)> {
-                            let (i, pin) = map_res(u8, PinPolicy::try_from).parse(i)?;
-                            let (i, touch) = map_res(u8, TouchPolicy::try_from).parse(i)?;
-                            let (i, _) = eof(i)?;
+        let mut rest = &buf[..];
 
-                            Ok((i, (pin, touch)))
-                        }
-
-                        metadata.policy =
-                            Some(policy_parser(tlv.value).map_err(|_| Error::ParseError)?.1);
-                        Ok(metadata)
-                    }
-                    3 => {
-                        fn origin_parser(i: &[u8]) -> nom::IResult<&[u8], Origin> {
-                            let (i, origin) = map_res(u8, Origin::try_from).parse(i)?;
-                            let (i, _) = eof(i)?;
-
-                            Ok((i, origin))
-                        }
-
-                        metadata.origin =
-                            Some(origin_parser(tlv.value).map_err(|_| Error::ParseError)?.1);
-                        Ok(metadata)
-                    }
-                    4 => {
-                        match metadata.algorithm {
-                            SlotAlgorithmId::Asymmetric(alg) => {
-                                metadata.public = Some(read_public_key(alg, tlv.value, false)?);
-                            }
-                            _ => Err(Error::ParseError)?,
-                        }
-                        Ok(metadata)
-                    }
-                    5 => {
-                        fn default_parser(i: &[u8]) -> nom::IResult<&[u8], bool> {
-                            let (i, default) = u8(i)?;
-                            let (i, _) = eof(i)?;
-
-                            Ok((i, default == 1))
-                        }
-
-                        metadata.default =
-                            Some(default_parser(tlv.value).map_err(|_| Error::ParseError)?.1);
-                        Ok(metadata)
-                    }
-
-                    6 => {
-                        fn retries_parser(i: &[u8]) -> nom::IResult<&[u8], Retries> {
-                            let (i, retry_count) = u8(i)?;
-                            let (i, remaining_count) = u8(i)?;
-                            let (i, _) = eof(i)?;
-
-                            Ok((
-                                i,
-                                Retries {
-                                    retry_count,
-                                    remaining_count,
-                                },
-                            ))
-                        }
-
-                        metadata.retries =
-                            Some(retries_parser(tlv.value).map_err(|_| Error::ParseError)?.1);
-                        Ok(metadata)
-                    }
-
-                    _unsupported => {
-                        // New unsupported tags
-                        // https://docs.yubico.com/yesdk/users-manual/application-piv/apdu/metadata.html
-                        Ok(metadata)
-                    }
-                },
-                err => err,
-            },
-        )
-        .parse(buf.as_ref());
-
-        match out {
-            Ok((_, res)) => res,
-            _ => Err(Error::ParseError),
+        // A reply with no fields at all describes nothing.
+        if rest.is_empty() {
+            return Err(Error::ParseError);
         }
+
+        while !rest.is_empty() {
+            let (next, tlv) = Tlv::parse(rest).map_err(|_| Error::ParseError)?;
+            rest = next;
+
+            match (tlv.tag, tlv.value) {
+                (1, &[algorithm]) => {
+                    metadata.algorithm = SlotAlgorithmId::try_from(algorithm)?;
+                }
+                (2, &[pin, touch]) => {
+                    metadata.policy = Some((
+                        PinPolicy::try_from(pin).map_err(|_| Error::ParseError)?,
+                        TouchPolicy::try_from(touch).map_err(|_| Error::ParseError)?,
+                    ));
+                }
+                (3, &[origin]) => {
+                    metadata.origin =
+                        Some(Origin::try_from(origin).map_err(|_| Error::ParseError)?);
+                }
+                // The public key can only be read once the algorithm field
+                // has said what kind of key it is.
+                (4, public) => match metadata.algorithm {
+                    SlotAlgorithmId::Asymmetric(algorithm) => {
+                        metadata.public = Some(read_public_key(algorithm, public, false)?);
+                    }
+                    _ => return Err(Error::ParseError),
+                },
+                (5, &[default]) => metadata.default = Some(default == 1),
+                (6, &[retry_count, remaining_count]) => {
+                    metadata.retries = Some(Retries {
+                        retry_count,
+                        remaining_count,
+                    });
+                }
+                // A known field with a value of the wrong size.
+                (1..=6, _) => return Err(Error::ParseError),
+                // New unsupported tags
+                // https://docs.yubico.com/yesdk/users-manual/application-piv/apdu/metadata.html
+                _ => (),
+            }
+        }
+
+        Ok(metadata)
     }
 }
 
@@ -1660,6 +1612,67 @@ mod tests {
         let metadata = SlotMetadata::try_from(raw).expect("well-formed PIN metadata");
 
         assert_eq!(metadata.remaining_retries(), Ok(0));
+    }
+
+    fn parse_metadata(raw: &[u8]) -> Result<SlotMetadata> {
+        SlotMetadata::try_from(Buffer::new(raw.to_vec()))
+    }
+
+    #[test]
+    fn key_slot_metadata_fields_are_read() {
+        use super::Origin;
+        use crate::{PinPolicy, TouchPolicy};
+
+        // P-256, PIN once, touch never, generated on the device, plus a
+        // field with a tag from newer firmware that is skipped.
+        let metadata = parse_metadata(&[
+            0x01, 0x01, 0x11, 0x02, 0x02, 0x02, 0x01, 0x03, 0x01, 0x01, 0x7e, 0x02, 0xaa, 0xbb,
+        ])
+        .expect("well-formed metadata");
+
+        assert_eq!(
+            metadata.algorithm,
+            SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256)
+        );
+        assert_eq!(metadata.policy, Some((PinPolicy::Once, TouchPolicy::Never)));
+        assert_eq!(metadata.origin, Some(Origin::Generated));
+        assert!(metadata.public.is_none());
+        assert_eq!(metadata.retries, None);
+    }
+
+    /// Anything after the last well-formed field used to be ignored.
+    #[test]
+    fn metadata_with_trailing_garbage_is_refused() {
+        let valid = [0x01, 0x01, 0xff, 0x06, 0x02, 0x03, 0x03];
+        assert!(parse_metadata(&valid).is_ok());
+
+        for garbage in [&[0x05][..], &[0x05, 0x04, 0x01], &[0xff]] {
+            let mut raw = valid.to_vec();
+            raw.extend_from_slice(garbage);
+            assert_eq!(parse_metadata(&raw).err(), Some(Error::ParseError));
+        }
+
+        assert_eq!(parse_metadata(&[]).err(), Some(Error::ParseError));
+    }
+
+    #[test]
+    fn metadata_field_of_the_wrong_size_is_refused() {
+        for raw in [
+            &[0x01, 0x00][..],                           // algorithm: empty
+            &[0x01, 0x02, 0x11, 0x11],                   // algorithm: two bytes
+            &[0x01, 0x01, 0x11, 0x02, 0x01, 0x02],       // policy: one byte
+            &[0x01, 0x01, 0x11, 0x03, 0x02, 0x01, 0x01], // origin: two bytes
+            &[0x01, 0x01, 0xff, 0x05, 0x00],             // default flag: empty
+            &[0x01, 0x01, 0xff, 0x06, 0x01, 0x03],       // retries: one byte
+            &[0x01, 0x01, 0x11, 0x02, 0x02, 0x09, 0x01], // policy: unknown PIN policy
+            &[0x01, 0x01, 0xff, 0x04, 0x01, 0x00],       // public key on a PIN slot
+        ] {
+            assert_eq!(
+                parse_metadata(raw).err(),
+                Some(Error::ParseError),
+                "{raw:02x?}"
+            );
+        }
     }
 
     /// Metadata of a key slot has no attempt counters.

@@ -55,7 +55,6 @@ ed25519-dalek = { version = "3.0.0", features = ["alloc", "pkcs8"] }
 elliptic-curve = "0.14.3"
 hex = { package = "base16ct", version = "1.0.0", features = ["alloc"] }
 log = "0.4.35"
-nom = "8.0.0"
 p256 = "0.14.0"
 p384 = "0.14.0"
 pcsc = "2.9.0"

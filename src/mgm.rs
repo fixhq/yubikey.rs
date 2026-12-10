@@ -49,7 +49,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 #[cfg(feature = "untested")]
 use {
     crate::{
-        Buffer, Serial, Version,
+        Buffer, Version,
         consts::{
             CB_BUF_MAX, TAG_AUTO_EJECT_TIMEOUT, TAG_CHALRESP_TIMEOUT, TAG_CONFIG_LOCK,
             TAG_DEVICE_FLAGS, TAG_FORM_FACTOR, TAG_NFC_ENABLED, TAG_NFC_SUPPORTED, TAG_REBOOT,
@@ -751,162 +751,78 @@ pub struct DeviceInfo {
 impl DeviceInfo {
     #[cfg(feature = "untested")]
     pub(crate) fn parse(input: &[u8]) -> Result<Self> {
-        use nom::{
-            Parser,
-            bytes::complete::take,
-            combinator::{eof, map},
-            multi::fold_many1,
-            number::complete::{be_u16, be_u32, u8},
-        };
-
-        fn u8_parser(i: &[u8]) -> nom::IResult<&[u8], u8> {
-            let (i, v) = u8(i)?;
-            let (i, _) = eof(i)?;
-
-            Ok((i, v))
-        }
-        fn u16_parser(i: &[u8]) -> nom::IResult<&[u8], u16> {
-            let (i, v) = be_u16(i)?;
-            let (i, _) = eof(i)?;
-
-            Ok((i, v))
+        /// A value that must be exactly `N` bytes long.
+        fn exact<const N: usize>(value: &[u8]) -> Result<[u8; N]> {
+            value.try_into().map_err(|_| Error::ParseError)
         }
 
-        fn capability_parser(i: &[u8]) -> nom::IResult<&[u8], Capability> {
-            let (i, v) = map(be_u16, Capability::from_bits_retain).parse(i)?;
-            let (i, _) = eof(i)?;
-
-            Ok((i, v))
-        }
-        fn serial_parser(i: &[u8]) -> nom::IResult<&[u8], Serial> {
-            let (i, v) = map(be_u32, Serial).parse(i)?;
-            let (i, _) = eof(i)?;
-
-            Ok((i, v))
+        fn capability(value: &[u8]) -> Result<Capability> {
+            Ok(Capability::from_bits_retain(u16::from_be_bytes(exact(
+                value,
+            )?)))
         }
 
-        #[derive(Debug, Default)]
-        struct Info {
-            usb_supported_apps: Option<Capability>,
-            usb_enabled_apps: Option<Capability>,
-            nfc_supported_apps: Option<Capability>,
-            nfc_enabled_apps: Option<Capability>,
-            serial: Option<Serial>,
-            form_factor: Option<FormFactor>,
-            version: Option<Version>,
-            auto_eject_timeout: Option<u16>,
-            challenge_response_timeout: Option<u8>,
-            device_flags: Option<DeviceFlags>,
-            is_locked: bool,
-        }
+        // One length byte, then exactly that many bytes of TLV fields, of
+        // which there must be at least one.
+        let (&len, mut rest) = input.split_first().ok_or(Error::ParseError)?;
 
-        let (input, len) = u8(input).map_err(|_: nom::Err<()>| Error::ParseError)?;
-        let (input, rest) = take(len)(input).map_err(|_: nom::Err<()>| Error::ParseError)?;
-        let (_, _) = eof(input).map_err(|_: nom::Err<()>| Error::ParseError)?;
-
-        let out = fold_many1(
-            |input| Tlv::parse(input).map_err(|_| nom::Err::Error(())),
-            || Ok(Info::default()),
-            |acc: Result<Info>, tlv| match acc {
-                Ok(mut config) => {
-                    match tlv.tag {
-                        v if v == TAG_USB_SUPPORTED => {
-                            config.usb_supported_apps = Some(
-                                capability_parser(tlv.value)
-                                    .map_err(|_| Error::ParseError)?
-                                    .1,
-                            );
-                            Ok(config)
-                        }
-                        v if v == TAG_USB_ENABLED => {
-                            config.usb_enabled_apps = Some(
-                                capability_parser(tlv.value)
-                                    .map_err(|_| Error::ParseError)?
-                                    .1,
-                            );
-                            Ok(config)
-                        }
-                        v if v == TAG_NFC_SUPPORTED => {
-                            config.nfc_supported_apps = Some(
-                                capability_parser(tlv.value)
-                                    .map_err(|_| Error::ParseError)?
-                                    .1,
-                            );
-                            Ok(config)
-                        }
-                        v if v == TAG_NFC_ENABLED => {
-                            config.nfc_enabled_apps = Some(
-                                capability_parser(tlv.value)
-                                    .map_err(|_| Error::ParseError)?
-                                    .1,
-                            );
-                            Ok(config)
-                        }
-                        v if v == TAG_SERIAL => {
-                            config.serial =
-                                Some(serial_parser(tlv.value).map_err(|_| Error::ParseError)?.1);
-                            Ok(config)
-                        }
-                        v if v == TAG_FORM_FACTOR => {
-                            config.form_factor = Some(FormFactor::parse(tlv.value)?);
-                            Ok(config)
-                        }
-                        v if v == TAG_VERSION => {
-                            config.version = Some(Version::parse(tlv.value)?);
-                            Ok(config)
-                        }
-                        v if v == TAG_AUTO_EJECT_TIMEOUT => {
-                            config.auto_eject_timeout =
-                                Some(u16_parser(tlv.value).map_err(|_| Error::ParseError)?.1);
-                            Ok(config)
-                        }
-                        v if v == TAG_CHALRESP_TIMEOUT => {
-                            config.challenge_response_timeout =
-                                Some(u8_parser(tlv.value).map_err(|_| Error::ParseError)?.1);
-                            Ok(config)
-                        }
-                        v if v == TAG_DEVICE_FLAGS => {
-                            config.device_flags = Some(
-                                DeviceFlags::parse(tlv.value)
-                                    .map_err(|_| Error::ParseError)?
-                                    .1,
-                            );
-                            Ok(config)
-                        }
-                        v if v == TAG_CONFIG_LOCK => {
-                            config.is_locked = tlv.value == b"\x01";
-                            Ok(config)
-                        }
-                        // TODO(baloo): implement config lock
-                        _unsupported => {
-                            // New unsupported tags
-                            Ok(config)
-                        }
-                    }
-                }
-                err => err,
-            },
-        )
-        .parse(rest)
-        .map_err(|_: nom::Err<()>| Error::ParseError)?
-        .1?;
-
-        let Some(usb_enabled_apps) = out.usb_enabled_apps else {
+        if rest.is_empty() || rest.len() != usize::from(len) {
             return Err(Error::ParseError);
-        };
+        }
+
+        let mut usb_enabled_apps = None;
+        let mut nfc_enabled_apps = None;
+        let mut auto_eject_timeout = None;
+        let mut challenge_response_timeout = None;
+        let mut device_flags = None;
+        let mut is_locked = false;
+
+        while !rest.is_empty() {
+            let (next, tlv) = Tlv::parse(rest).map_err(|_| Error::ParseError)?;
+            rest = next;
+
+            match tlv.tag {
+                TAG_USB_ENABLED => usb_enabled_apps = Some(capability(tlv.value)?),
+                TAG_NFC_ENABLED => nfc_enabled_apps = Some(capability(tlv.value)?),
+                TAG_AUTO_EJECT_TIMEOUT => {
+                    auto_eject_timeout = Some(u16::from_be_bytes(exact(tlv.value)?));
+                }
+                TAG_CHALRESP_TIMEOUT => {
+                    challenge_response_timeout = Some(u8::from_be_bytes(exact(tlv.value)?));
+                }
+                TAG_DEVICE_FLAGS => device_flags = Some(DeviceFlags::parse(tlv.value)?),
+                TAG_CONFIG_LOCK => is_locked = tlv.value == [0x01],
+
+                // Not reported to the caller, but still required to be
+                // well-formed: a reply with a damaged field is not trusted.
+                TAG_USB_SUPPORTED | TAG_NFC_SUPPORTED => {
+                    capability(tlv.value)?;
+                }
+                TAG_SERIAL => {
+                    exact::<4>(tlv.value)?;
+                }
+                TAG_FORM_FACTOR => {
+                    FormFactor::parse(tlv.value)?;
+                }
+                TAG_VERSION => {
+                    Version::parse(tlv.value)?;
+                }
+
+                // TODO(baloo): implement config lock
+                // New unsupported tags
+                _ => (),
+            }
+        }
 
         let config = DeviceConfig {
-            usb_enabled_apps,
-            nfc_enabled_apps: out.nfc_enabled_apps,
-            auto_eject_timeout: out.auto_eject_timeout,
-            challenge_response_timeout: out.challenge_response_timeout,
-            device_flags: out.device_flags,
+            usb_enabled_apps: usb_enabled_apps.ok_or(Error::ParseError)?,
+            nfc_enabled_apps,
+            auto_eject_timeout,
+            challenge_response_timeout,
+            device_flags,
         };
 
-        Ok(DeviceInfo {
-            config,
-            is_locked: out.is_locked,
-        })
+        Ok(DeviceInfo { config, is_locked })
     }
 }
 
@@ -937,10 +853,9 @@ pub enum FormFactor {
 impl FormFactor {
     #[cfg(feature = "untested")]
     fn parse(input: &[u8]) -> Result<Self> {
-        use nom::{combinator::eof, number::complete::u8};
-
-        let (i, v) = u8(input).map_err(|_: nom::Err<()>| Error::ParseError)?;
-        let (_i, _) = eof(i).map_err(|_: nom::Err<()>| Error::ParseError)?;
+        let &[v] = input else {
+            return Err(Error::ParseError);
+        };
 
         Ok(match v {
             0 => Self::Unknown,
@@ -969,17 +884,11 @@ bitflags! {
 
 impl DeviceFlags {
     #[cfg(feature = "untested")]
-    fn parse(i: &[u8]) -> nom::IResult<&[u8], Self> {
-        use nom::{
-            Parser,
-            combinator::{eof, map},
-            number::complete::u8,
-        };
-
-        let (i, v) = map(u8, Self::from_bits_retain).parse(i)?;
-        let (i, _) = eof(i)?;
-
-        Ok((i, v))
+    fn parse(input: &[u8]) -> Result<Self> {
+        match *input {
+            [bits] => Ok(Self::from_bits_retain(bits)),
+            _ => Err(Error::ParseError),
+        }
     }
 }
 
@@ -987,6 +896,61 @@ impl DeviceFlags {
 mod tests {
     use super::{MgmAlgorithmId, MgmKey};
     use crate::Error;
+
+    /// Device information as the management applet returns it: a length
+    /// byte, then TLV fields.
+    #[cfg(feature = "untested")]
+    const DEVICE_INFO: [u8; 26] = [
+        0x19, // 25 bytes follow
+        0x01, 0x02, 0x02, 0x3f, // USB supported
+        0x03, 0x02, 0x02, 0x3f, // USB enabled
+        0x02, 0x04, 0x00, 0xbc, 0x61, 0x4e, // serial 12345678
+        0x04, 0x01, 0x03, // form factor: USB-C keychain
+        0x05, 0x03, 0x05, 0x07, 0x02, // version 5.7.2
+        0x0a, 0x01, 0x01, // configuration is locked
+    ];
+
+    #[cfg(feature = "untested")]
+    #[test]
+    fn device_info_is_parsed() {
+        use super::{Capability, DeviceInfo};
+
+        let info = DeviceInfo::parse(&DEVICE_INFO).expect("well-formed device info");
+
+        assert_eq!(
+            info.config.usb_enabled_apps,
+            Capability::from_bits_retain(0x023f)
+        );
+        assert!(info.config.usb_enabled_apps.contains(Capability::PIV));
+        assert_eq!(info.config.nfc_enabled_apps, None);
+        assert_eq!(info.config.device_flags, None);
+        assert!(info.is_locked);
+    }
+
+    #[cfg(feature = "untested")]
+    #[test]
+    fn damaged_device_info_is_refused() {
+        use super::DeviceInfo;
+
+        let refused = |raw: &[u8]| DeviceInfo::parse(raw).err() == Some(Error::ParseError);
+
+        // Nothing at all, or a length that disagrees with the data.
+        assert!(refused(&[]));
+        assert!(refused(&[0x00]));
+        assert!(refused(&DEVICE_INFO[..25]));
+        let mut longer = DEVICE_INFO.to_vec();
+        longer.push(0x00);
+        assert!(refused(&longer));
+
+        // A field of the wrong size: one-byte "USB enabled".
+        assert!(refused(&[0x03, 0x03, 0x01, 0x3f]));
+        // The required "USB enabled" field is missing.
+        assert!(refused(&[0x03, 0x04, 0x01, 0x03]));
+        // A damaged field that is not reported is still not accepted.
+        assert!(refused(&[0x07, 0x03, 0x02, 0x02, 0x3f, 0x05, 0x01, 0x05]));
+        // Garbage after the last field used to be ignored.
+        assert!(refused(&[0x05, 0x03, 0x02, 0x02, 0x3f, 0xff]));
+    }
 
     #[test]
     fn key_length_selects_the_aes_variant() {
