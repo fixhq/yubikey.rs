@@ -13,9 +13,11 @@ env:
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: "-Dwarnings"
 
+# Runner images are pinned to a named version rather than `*-latest`, so a new
+# image arrives as a reviewed change. Bumped by hand.
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned Rust toolchain
@@ -32,11 +34,11 @@ jobs:
     strategy:
       matrix:
         include:
-          - platform: ubuntu-latest
+          - platform: ubuntu-26.04
             deps: sudo apt-get install libpcsclite-dev
-          - platform: windows-latest
+          - platform: windows-2025
             deps: true
-          - platform: macos-latest
+          - platform: macos-26
             deps: true
     runs-on: ${{ matrix.platform }}
     steps:
@@ -50,7 +52,7 @@ jobs:
       - run: cargo test --locked --workspace --all-features --release
 
   rustfmt:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,7 +66,7 @@ jobs:
         run: cargo fmt --all -- --check
 
   clippy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned Rust toolchain
@@ -78,7 +80,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   doc:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     env:
       # Build the docs the way docs.rs does (`--cfg docsrs`) and fail on any
       # rustdoc warning, such as a broken intra-doc link. docs.rs uses nightly;
@@ -96,7 +98,7 @@ jobs:
       - run: cargo doc --locked --workspace --lib --no-deps --all-features
 
   deny:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned Rust toolchain

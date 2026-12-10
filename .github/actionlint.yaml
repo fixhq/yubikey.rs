@@ -1,0 +1,8 @@
+# actionlint 1.7.12 (March 2026, the latest release) predates the
+# `ubuntu-26.04` hosted runner label and reports it as unknown. It is a real
+# label: the official image table lists `ubuntu-latest` and `ubuntu-26.04` for
+# the same image. Listing it here tells actionlint to accept it.
+# Remove this file once actionlint knows the label.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
