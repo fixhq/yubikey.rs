@@ -23,7 +23,7 @@ jobs:
         # rust-toolchain.toml, the single place the compiler is pinned.
         run: rustup toolchain install --no-self-update
       - run: sudo apt-get install libpcsclite-dev
-      - run: cargo check
+      - run: cargo check --locked
 
   test:
     strategy:
@@ -43,8 +43,8 @@ jobs:
         # rust-toolchain.toml, the single place the compiler is pinned.
         run: rustup toolchain install --no-self-update
       - run: ${{ matrix.deps }}
-      - run: cargo build --all --all-features --release
-      - run: cargo test --all --all-features --release
+      - run: cargo build --locked --all --all-features --release
+      - run: cargo test --locked --all --all-features --release
 
   rustfmt:
     runs-on: ubuntu-latest
@@ -69,4 +69,4 @@ jobs:
         # rust-toolchain.toml, the single place the compiler is pinned.
         run: rustup toolchain install --no-self-update
       - run: sudo apt-get install libpcsclite-dev
-      - run: cargo clippy --all --all-features -- -D warnings
+      - run: cargo clippy --locked --all --all-features -- -D warnings
