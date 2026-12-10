@@ -8,7 +8,7 @@ use cipher::common::getrandom::SysRng;
 use cipher::common::Generate;
 use log::trace;
 use once_cell::sync::Lazy;
-use rsa::{pkcs1v15, RsaPublicKey};
+use rsa::{pkcs1v15, PublicKey as RsaPublicKey};
 use sha2::{Digest, Sha256};
 use signature::hazmat::PrehashVerifier;
 use std::{env, ops::Range, str::FromStr, sync::Mutex, time::Duration};

@@ -57,7 +57,7 @@ use elliptic_curve::{sec1::Sec1Point as EcPublicKey, PublicKey};
 use log::{debug, error, warn};
 use p256::NistP256;
 use p384::NistP384;
-use rsa::{pkcs8::EncodePublicKey, BoxedUint, RsaPublicKey};
+use rsa::{pkcs8::EncodePublicKey, BoxedUint, PublicKey as RsaPublicKey};
 use std::{
     fmt::{Display, Formatter},
     str::FromStr,
@@ -74,7 +74,7 @@ use zeroize::Zeroizing;
 use crate::consts::CB_OBJ_MAX;
 
 #[cfg(feature = "untested")]
-use rsa::{traits::PrivateKeyParts, RsaPrivateKey};
+use rsa::{traits::PrivateKeyParts, PrivateKey as RsaPrivateKey};
 
 /// PIV Applet Name
 pub(crate) const APPLET_NAME: &str = "PIV";

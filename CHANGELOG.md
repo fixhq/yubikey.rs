@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix: Replace panicking assert!/expect with Result returns in Apdu::data() and Tlv::write_as closure
 - Add Support for AES Management Keys
 - Dependencies Upgraded 2026-04-06
+- Dependencies Upgraded 2026-12-09: `rsa 0.10.0` (final release) and `ecdsa 0.17.1` (`0.17.0` was yanked); all requirements now name full versions
+- MSRV is now 1.89
 
 ### Added
 
