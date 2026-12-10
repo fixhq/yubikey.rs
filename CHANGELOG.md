@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependencies Upgraded 2026-12-09: `rsa 0.10.0` (final release) and `ecdsa 0.17.1` (`0.17.0` was yanked); all requirements now name full versions
 - MSRV is now 1.100
 - 2024 edition upgrade
+- Fix: `YubiKey::open` no longer returns whichever YubiKey happened to be free when another reader was in use; a busy reader is now an error, because it may hold a second YubiKey. More than one YubiKey gives the new `Error::MultipleYubiKeys` instead of a PC/SC error with no detail. Use `YubiKey::open_by_serial` to choose
 - Removed `MgmKey::set_default`, which put the publicly known default management key on a device in one call. Resetting is still possible by spelling it out: `MgmKey::get_default(&yubikey)?.set_manual(&mut yubikey, false)`
 - Fix: `YubiKey::get_pin_retries` reads the count from the PIN's metadata. It no longer re-selects the PIV application, which silently dropped PIN verification and management key authentication
 - `piv::generate` and the key import functions take a new `piv::ExistingKey` argument. With `ExistingKey::Keep` a slot that already holds a private key is left untouched and the call fails with the new `Error::SlotOccupied`; `ExistingKey::Replace` gives the previous behavior of destroying the key that was there

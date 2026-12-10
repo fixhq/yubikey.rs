@@ -73,6 +73,10 @@ pub enum Error {
     /// Memory error
     MemoryError,
 
+    /// More than one YubiKey is attached and the call did not say which one
+    /// to use.
+    MultipleYubiKeys,
+
     /// Not supported
     NotSupported,
 
@@ -159,6 +163,7 @@ impl Error {
             Error::InvalidObject => f.write_str("invalid object"),
             Error::KeyError => f.write_str("key error"),
             Error::MemoryError => f.write_str("memory error"),
+            Error::MultipleYubiKeys => f.write_str("more than one YubiKey detected"),
             Error::NotSupported => f.write_str("not supported"),
             Error::NotFound => f.write_str("not found"),
             Error::ParseError => f.write_str("parse error"),

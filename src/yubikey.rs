@@ -182,6 +182,53 @@ impl Display for Version {
     }
 }
 
+/// Picks the single usable device out of the results of opening every reader.
+///
+/// `release` is called for every opened device that is not returned.
+fn select_only<T>(
+    candidates: impl IntoIterator<Item = Result<T>>,
+    release: impl Fn(T),
+) -> Result<T> {
+    let mut found: Option<T> = None;
+    let mut unsupported = None;
+
+    for candidate in candidates {
+        match candidate {
+            Ok(device) => {
+                if let Some(previous) = found.take() {
+                    // Two usable devices: refuse to guess.
+                    release(previous);
+                    release(device);
+                    return Err(Error::MultipleYubiKeys);
+                }
+
+                found = Some(device);
+            }
+            // A reader we could not look into may hold another YubiKey, so
+            // "the only one we could open" is not "the only one".
+            Err(
+                e @ Error::PcscError {
+                    inner: Some(pcsc::Error::SharingViolation),
+                },
+            ) => {
+                if let Some(previous) = found.take() {
+                    release(previous);
+                }
+                return Err(e);
+            }
+            // Remember this so the caller is told why the key was refused
+            // instead of "not found".
+            Err(e @ Error::UnsupportedFirmware { .. }) => {
+                unsupported.get_or_insert(e);
+            }
+            // An empty reader, or a card that is not a YubiKey.
+            Err(_) => (),
+        }
+    }
+
+    found.ok_or(unsupported.unwrap_or(Error::NotFound))
+}
+
 /// YubiKey device: primary API for opening a session and performing various operations.
 ///
 /// Almost all functionality in this library will require an open session
@@ -208,59 +255,31 @@ impl fmt::Debug for YubiKey {
 }
 
 impl YubiKey {
-    /// Open a connection to a YubiKey.
+    /// Open a connection to the one YubiKey attached to this system.
     ///
-    /// Returns an error if more than one YubiKey is detected (or none at all).
-    /// If the only YubiKey found has firmware older than
-    /// [`Version::MIN_SUPPORTED`], the error is [`Error::UnsupportedFirmware`].
+    /// This succeeds only when it is certain which YubiKey is meant:
     ///
-    /// NOTE: If multiple YubiKeys are connected, but we are only able to
-    /// open one of them (e.g. because the other one is in use, and the
-    /// connection doesn't allow sharing), the YubiKey that we were able to
-    /// open is returned.
+    /// - If more than one YubiKey can be opened, the error is
+    ///   [`Error::MultipleYubiKeys`].
+    /// - If any reader is in use by another program and cannot be shared, the
+    ///   error is that PC/SC sharing violation. The busy reader may hold a
+    ///   second YubiKey, so returning the one that happened to be free could
+    ///   hand back the wrong device.
+    /// - If no YubiKey is found, the error is [`Error::NotFound`], or
+    ///   [`Error::UnsupportedFirmware`] if one was found with firmware older
+    ///   than [`Version::MIN_SUPPORTED`].
     ///
-    /// If you need to operate in environments with more than one YubiKey
-    /// attached to the same system, use [`YubiKey::open_by_serial`] or
-    /// [`yubikey::reader::Context`][`Context`] to select from the available
-    /// PC/SC readers.
+    /// When more than one YubiKey or smart card reader is in play, use
+    /// [`YubiKey::open_by_serial`] or [`yubikey::reader::Context`][`Context`]
+    /// to say which one you want.
     pub fn open() -> Result<Self> {
-        let mut yubikey: Option<Self> = None;
-        let mut unsupported = None;
-
         let mut readers = Context::open()?;
-        for reader in readers.iter()? {
-            match reader.open() {
-                Ok(yk_found) => {
-                    if let Some(yk_stored) = yubikey {
-                        // We found two YubiKeys, so we won't use either.
-                        // Don't reset them.
-                        let _ = yk_stored.disconnect(pcsc::Disposition::LeaveCard);
-                        let _ = yk_found.disconnect(pcsc::Disposition::LeaveCard);
 
-                        error!("multiple YubiKeys detected!");
-                        return Err(Error::PcscError { inner: None });
-                    } else {
-                        yubikey = Some(yk_found);
-                    }
-                }
-                // Remember this so the caller is told why the key was refused
-                // instead of "not found".
-                Err(e @ Error::UnsupportedFirmware { .. }) => {
-                    unsupported.get_or_insert(e);
-                }
-                Err(_) => (),
-            }
-        }
-
-        if let Some(yubikey) = yubikey {
-            // We found exactly one YubiKey that we could open, so we return it.
-            Ok(yubikey)
-        } else if let Some(e) = unsupported {
-            Err(e)
-        } else {
-            error!("no YubiKey detected!");
-            Err(Error::NotFound)
-        }
+        select_only(readers.iter()?.map(|reader| reader.open()), |yubikey| {
+            // Not the device we will use: release it without resetting it.
+            let _ = yubikey.disconnect(pcsc::Disposition::LeaveCard);
+        })
+        .inspect_err(|e| error!("could not select a single YubiKey: {}", e))
     }
 
     /// Open a YubiKey with a specific serial number.
@@ -820,8 +839,70 @@ impl<'a> TryFrom<&'a Reader<'_>> for YubiKey {
 
 #[cfg(test)]
 mod tests {
-    use super::Version;
-    use crate::Error;
+    use super::{Version, select_only};
+    use crate::{Error, Result};
+    use std::cell::RefCell;
+
+    const BUSY: Error = Error::PcscError {
+        inner: Some(pcsc::Error::SharingViolation),
+    };
+    const OLD_FIRMWARE: Error = Error::UnsupportedFirmware {
+        version: Version {
+            major: 5,
+            minor: 4,
+            patch: 3,
+        },
+    };
+
+    /// Runs `select_only` over `candidates` and reports the result together
+    /// with the devices that were released.
+    fn select(candidates: Vec<Result<u32>>) -> (Result<u32>, Vec<u32>) {
+        let released = RefCell::new(Vec::new());
+        let result = select_only(candidates, |device| released.borrow_mut().push(device));
+        (result, released.into_inner())
+    }
+
+    #[test]
+    fn a_single_device_is_selected() {
+        assert_eq!(select(vec![Ok(1)]), (Ok(1), vec![]));
+        // Empty readers and other smart cards are skipped.
+        assert_eq!(
+            select(vec![Err(Error::GenericError), Ok(1), Err(Error::NotFound)]),
+            (Ok(1), vec![])
+        );
+    }
+
+    #[test]
+    fn two_devices_are_refused_and_both_released() {
+        assert_eq!(
+            select(vec![Ok(1), Ok(2), Ok(3)]),
+            (Err(Error::MultipleYubiKeys), vec![1, 2])
+        );
+    }
+
+    /// A busy reader may hold a second YubiKey, so the free one is not
+    /// returned, whichever order the readers come in.
+    #[test]
+    fn a_busy_reader_makes_the_choice_uncertain() {
+        assert_eq!(select(vec![Ok(1), Err(BUSY)]), (Err(BUSY), vec![1]));
+        assert_eq!(select(vec![Err(BUSY), Ok(1)]), (Err(BUSY), vec![]));
+        assert_eq!(select(vec![Err(BUSY)]), (Err(BUSY), vec![]));
+    }
+
+    #[test]
+    fn nothing_found() {
+        assert_eq!(select(vec![]), (Err(Error::NotFound), vec![]));
+        assert_eq!(
+            select(vec![Err(Error::GenericError)]),
+            (Err(Error::NotFound), vec![])
+        );
+    }
+
+    #[test]
+    fn old_firmware_is_reported_only_when_nothing_else_is_usable() {
+        assert_eq!(select(vec![Err(OLD_FIRMWARE)]), (Err(OLD_FIRMWARE), vec![]));
+        assert_eq!(select(vec![Err(OLD_FIRMWARE), Ok(1)]), (Ok(1), vec![]));
+    }
 
     fn version(major: u8, minor: u8, patch: u8) -> Version {
         Version {
