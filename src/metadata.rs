@@ -30,7 +30,7 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{iter, marker::PhantomData};
+use std::marker::PhantomData;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -125,7 +125,7 @@ impl<T: MetadataType> Metadata<T> {
 
     /// Write metadata
     pub(crate) fn write(&self, txn: &Transaction<'_>) -> Result<()> {
-        if self.inner.len() > CB_OBJ_MAX - CB_OBJ_TAG_MAX {
+        if self.inner.len() > ITEMS_MAX {
             return Err(Error::GenericError);
         }
 
@@ -161,110 +161,73 @@ impl<T: MetadataType> Metadata<T> {
         Err(Error::GenericError)
     }
 
-    /// Set metadata item
+    /// Set, replace or remove a metadata item.
+    ///
+    /// An empty `item` removes the tag. Otherwise the item takes the place of
+    /// the existing one with that tag, or is appended if there is none. The
+    /// order of the other items is kept.
+    ///
+    /// The metadata is rebuilt from its parsed items rather than patched in
+    /// place, so every length is taken from the TLV parser. Metadata that does
+    /// not parse is refused with an error and left as it was, instead of being
+    /// edited at offsets taken from its own, possibly wrong, length fields.
+    /// If the same tag occurs more than once, all of its occurrences are
+    /// replaced by the one new item, so no stale copy stays behind.
     pub(crate) fn set_item(&mut self, tag: u8, item: &[u8]) -> Result<()> {
-        let mut cb_temp: usize = 0;
-        let mut tag_temp: u8 = 0;
-        let mut cb_len: usize = 0;
+        // Built with the full object capacity up front, like `inner`, so
+        // adding items never reallocates and leaves an unwiped copy of
+        // protected data in freed memory.
+        let mut updated = Zeroizing::new(Vec::with_capacity(CB_OBJ_MAX));
+        let mut placed = false;
 
-        let mut offset = 0;
+        let mut data = &self.inner[..];
 
-        while offset < self.inner.len() {
-            tag_temp = self.inner[offset];
-            offset += 1;
+        while !data.is_empty() {
+            let (remaining, tlv) = Tlv::parse(data)?;
+            data = remaining;
 
-            cb_len = get_length(&self.inner[offset..], &mut cb_temp);
-            offset += cb_len;
+            if tlv.tag != tag {
+                append_item(&mut updated, tlv.tag, tlv.value)?;
+            } else if !placed {
+                // The new item goes where the first old one was.
+                placed = true;
 
-            if tag_temp == tag {
-                break;
-            }
-
-            offset += cb_temp;
-
-            // `cb_temp` is a device-declared length; a value that overshoots the
-            // buffer must not be allowed to push `offset` past the end.
-            if offset > self.inner.len() {
-                return Err(Error::GenericError);
+                if !item.is_empty() {
+                    append_item(&mut updated, tag, item)?;
+                }
             }
         }
 
-        if tag_temp != tag {
-            if item.is_empty() {
-                // We've been asked to delete an existing item that isn't in the blob
-                return Ok(());
-            }
-
-            // We did not find an existing tag, append. A well-formed scan must
-            // have consumed exactly the whole buffer; anything else means the
-            // device-supplied metadata was malformed.
-            if offset != self.inner.len() {
-                return Err(Error::GenericError);
-            }
-            self.inner.extend(iter::repeat_n(
-                0,
-                1 + get_length_size(item.len()) + item.len(),
-            ));
-            Tlv::write(&mut self.inner[offset..], tag, item)?;
-
-            return Ok(());
+        if !placed && !item.is_empty() {
+            append_item(&mut updated, tag, item)?;
         }
 
-        // Found tag
-
-        // `cb_temp` is the device-declared value length; ensure the value
-        // actually fits in the remaining buffer before indexing with it.
-        let value_end = offset.checked_add(cb_temp).ok_or(Error::GenericError)?;
-        if value_end > self.inner.len() {
-            return Err(Error::GenericError);
-        }
-
-        // Check length, if it matches, overwrite
-        if cb_temp == item.len() {
-            self.inner[offset..offset + item.len()].copy_from_slice(item);
-            return Ok(());
-        }
-
-        // Length doesn't match, expand/shrink to fit
-        let next_offset = offset + cb_temp;
-        // Must be signed to have negative offsets
-        let cb_moved: isize = (item.len() as isize - cb_temp as isize)
-            + if item.is_empty() {
-                // For tag, if deleting
-                -1
-            } else {
-                get_length_size(item.len()) as isize
-            }
-            // Accounts for different length encoding
-            - cb_len as isize;
-
-        // If length would cause buffer overflow or underflow, return error
-        let new_len = self.inner.len() as isize + cb_moved;
-        if new_len < 0 || new_len as usize > CB_OBJ_MAX {
-            return Err(Error::GenericError);
-        }
-
-        // Move remaining data
-        let orig_len = self.inner.len();
-        if cb_moved > 0 {
-            self.inner.extend(iter::repeat_n(0, cb_moved as usize));
-        }
-        self.inner.copy_within(
-            next_offset..orig_len,
-            (next_offset as isize + cb_moved) as usize,
-        );
-        self.inner
-            .resize((orig_len as isize + cb_moved) as usize, 0);
-
-        // Re-encode item and insert
-        if !item.is_empty() {
-            offset -= cb_len;
-            offset += set_length(&mut self.inner[offset..], item.len())?;
-            self.inner[offset..offset + item.len()].copy_from_slice(item);
-        }
+        // The previous buffer is wiped when it is dropped here.
+        self.inner = updated;
 
         Ok(())
     }
+}
+
+/// Largest set of items that can be stored: the biggest object the device
+/// holds, less the header that wraps the items when they are written.
+const ITEMS_MAX: usize = CB_OBJ_MAX - CB_OBJ_TAG_MAX;
+
+/// Appends one TLV to `buffer`, refusing to grow it past [`ITEMS_MAX`], so
+/// metadata that could not be written is refused when it is built.
+fn append_item(buffer: &mut Vec<u8>, tag: u8, value: &[u8]) -> Result<()> {
+    let start = buffer.len();
+    let end = start + 1 + get_length_size(value.len()) + value.len();
+
+    if end > ITEMS_MAX {
+        return Err(Error::SizeError);
+    }
+
+    // Within the reserved capacity, so this does not reallocate.
+    buffer.resize(end, 0);
+    Tlv::write(&mut buffer[start..], tag, value)?;
+
+    Ok(())
 }
 
 mod private {
@@ -293,8 +256,8 @@ mod private {
 
 #[cfg(test)]
 mod tests {
-    use super::{AdminData, ProtectedData, TAG_ADMIN, TAG_PROTECTED};
-    use crate::{Buffer, Error};
+    use super::{AdminData, ITEMS_MAX, ProtectedData, TAG_ADMIN, TAG_PROTECTED};
+    use crate::{Buffer, Error, consts::CB_OBJ_MAX};
 
     const TAG_FLAGS: u8 = 0x81;
     const TAG_MGM: u8 = 0x89;
@@ -341,6 +304,129 @@ mod tests {
     fn default_has_no_items() {
         let data = ProtectedData::default();
         assert_eq!(data.get_item(TAG_MGM), Err(Error::GenericError));
+    }
+
+    const TAG_OTHER: u8 = 0x83;
+
+    /// The raw item bytes, to check order and encoding.
+    fn raw(data: &ProtectedData) -> Vec<u8> {
+        data.inner.to_vec()
+    }
+
+    fn protected(items: &[u8]) -> ProtectedData {
+        ProtectedData::from_object(object(TAG_PROTECTED, items)).expect("well-formed object")
+    }
+
+    #[test]
+    fn set_item_appends_to_empty_metadata() {
+        let mut data = ProtectedData::default();
+        data.set_item(TAG_MGM, &[1, 2, 3]).expect("append");
+
+        assert_eq!(raw(&data), [TAG_MGM, 0x03, 1, 2, 3]);
+        assert!(!data.is_empty());
+    }
+
+    #[test]
+    fn set_item_replaces_in_place_and_keeps_order() {
+        let mut data = protected(&[
+            TAG_FLAGS, 0x01, 0x01, TAG_MGM, 0x02, 0xaa, 0xbb, TAG_OTHER, 0x01, 0x09,
+        ]);
+
+        // Same length, longer, shorter: the item stays between its neighbors.
+        for new_value in [&[0xcc, 0xdd][..], &[1, 2, 3, 4, 5], &[7]] {
+            data.set_item(TAG_MGM, new_value).expect("replace");
+
+            let mut expected = vec![TAG_FLAGS, 0x01, 0x01, TAG_MGM, new_value.len() as u8];
+            expected.extend_from_slice(new_value);
+            expected.extend_from_slice(&[TAG_OTHER, 0x01, 0x09]);
+            assert_eq!(raw(&data), expected);
+        }
+    }
+
+    /// 127 bytes takes a one-byte length, 128 a two-byte one, 256 three.
+    #[test]
+    fn set_item_handles_every_length_form() {
+        let mut data = protected(&[TAG_FLAGS, 0x01, 0x01, TAG_OTHER, 0x01, 0x09]);
+
+        for len in [127usize, 128, 255, 256, 127] {
+            let value = vec![0x5a; len];
+            data.set_item(TAG_MGM, &value).expect("set");
+
+            assert_eq!(data.get_item(TAG_MGM), Ok(&value[..]), "{len} bytes");
+            assert_eq!(data.get_item(TAG_FLAGS), Ok(&[0x01][..]));
+            assert_eq!(data.get_item(TAG_OTHER), Ok(&[0x09][..]));
+        }
+    }
+
+    #[test]
+    fn set_item_with_an_empty_value_removes_the_item() {
+        let mut data = protected(&[TAG_FLAGS, 0x01, 0x01, TAG_MGM, 0x02, 0xaa, 0xbb]);
+
+        data.set_item(TAG_MGM, &[]).expect("remove");
+        assert_eq!(raw(&data), [TAG_FLAGS, 0x01, 0x01]);
+
+        // Removing something that is not there changes nothing.
+        data.set_item(TAG_MGM, &[]).expect("remove again");
+        assert_eq!(raw(&data), [TAG_FLAGS, 0x01, 0x01]);
+
+        data.set_item(TAG_FLAGS, &[]).expect("remove last item");
+        assert!(data.is_empty());
+    }
+
+    /// A second copy of the tag must not survive: after a removal it would
+    /// become the value `get_item` returns.
+    #[test]
+    fn set_item_leaves_no_duplicate_of_the_tag() {
+        let duplicated = [
+            TAG_MGM, 0x01, 0x11, TAG_FLAGS, 0x01, 0x01, TAG_MGM, 0x01, 0x22,
+        ];
+
+        let mut data = protected(&duplicated);
+        data.set_item(TAG_MGM, &[0x33]).expect("replace");
+        assert_eq!(raw(&data), [TAG_MGM, 0x01, 0x33, TAG_FLAGS, 0x01, 0x01]);
+
+        let mut data = protected(&duplicated);
+        data.set_item(TAG_MGM, &[]).expect("remove");
+        assert_eq!(raw(&data), [TAG_FLAGS, 0x01, 0x01]);
+        assert_eq!(data.get_item(TAG_MGM), Err(Error::GenericError));
+    }
+
+    /// Metadata whose own length fields are wrong is refused and left alone.
+    #[test]
+    fn set_item_refuses_malformed_metadata() {
+        // The second item claims 9 bytes; 1 follows.
+        let malformed = [TAG_FLAGS, 0x01, 0x01, TAG_OTHER, 0x09, 0xaa];
+        let mut data = protected(&malformed);
+
+        assert_eq!(data.set_item(TAG_MGM, &[1, 2, 3]), Err(Error::SizeError));
+        assert_eq!(data.set_item(TAG_FLAGS, &[]), Err(Error::SizeError));
+        assert_eq!(raw(&data), malformed);
+    }
+
+    #[test]
+    fn set_item_refuses_to_outgrow_the_object() {
+        let mut data = protected(&[TAG_FLAGS, 0x01, 0x01]);
+
+        // Largest value that still fits next to the 3-byte flags item, with
+        // its own 4-byte header.
+        let fits = vec![0u8; ITEMS_MAX - 3 - 4];
+        data.set_item(TAG_MGM, &fits).expect("fits exactly");
+        assert_eq!(raw(&data).len(), ITEMS_MAX);
+
+        let too_big = vec![0u8; ITEMS_MAX - 3 - 4 + 1];
+        assert_eq!(data.set_item(TAG_MGM, &too_big), Err(Error::SizeError));
+        // The failed attempt changed nothing.
+        assert_eq!(data.get_item(TAG_MGM), Ok(&fits[..]));
+    }
+
+    /// The buffer keeps its full reserved capacity, so later growth does not
+    /// reallocate and strand a copy of protected data.
+    #[test]
+    fn set_item_keeps_the_reserved_capacity() {
+        let mut data = protected(&[TAG_FLAGS, 0x01, 0x01]);
+        data.set_item(TAG_MGM, &[0x42; 24]).expect("set");
+
+        assert!(data.inner.capacity() >= CB_OBJ_MAX);
     }
 
     /// Adding the management key to existing protected data must keep the
