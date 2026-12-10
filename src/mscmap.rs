@@ -97,7 +97,7 @@ impl MsContainer {
             return Err(Error::InvalidObject);
         }
 
-        for chunk in tlv.value.chunks_exact(Self::REC_LEN) {
+        for chunk in tlv.value.as_chunks::<{ Self::REC_LEN }>().0 {
             containers.push(MsContainer::new(chunk)?);
         }
 
@@ -117,8 +117,9 @@ impl MsContainer {
 
         let mut buf = [0u8; CB_OBJ_MAX];
         let offset = Tlv::write_as(&mut buf, TAG_MSCMAP, data_len, |buf| {
-            for (i, chunk) in buf.chunks_exact_mut(Self::REC_LEN).enumerate() {
-                chunk.copy_from_slice(&containers[i].to_bytes());
+            let (chunks, _) = buf.as_chunks_mut::<{ Self::REC_LEN }>();
+            for (chunk, container) in chunks.iter_mut().zip(containers) {
+                *chunk = container.to_bytes();
             }
             Ok(())
         })?;
@@ -140,8 +141,9 @@ impl MsContainer {
         let mut name = [0u16; Self::NAME_LEN];
         let name_bytes_len = Self::NAME_LEN * 2;
 
-        for (i, chunk) in bytes[..name_bytes_len].chunks_exact(2).enumerate() {
-            name[i] = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let (name_chunks, _) = bytes[..name_bytes_len].as_chunks::<2>();
+        for (unit, chunk) in name.iter_mut().zip(name_chunks) {
+            *unit = u16::from_le_bytes(*chunk);
         }
 
         let mut cert_fingerprint = [0u8; 20];
@@ -172,8 +174,8 @@ impl MsContainer {
         // TODO(tarcieri): use array instead of `Vec`
         let mut bytes = Vec::with_capacity(Self::REC_LEN);
 
-        for i in 0..Self::NAME_LEN {
-            bytes.extend_from_slice(&self.name[i].to_le_bytes());
+        for unit in &self.name {
+            bytes.extend_from_slice(&unit.to_le_bytes());
         }
 
         bytes.push(self.slot.into());
@@ -195,5 +197,45 @@ impl<'a> TryFrom<&'a [u8]> for MsContainer {
 
     fn try_from(bytes: &'a [u8]) -> Result<Self> {
         Self::new(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MsContainer;
+    use crate::{piv::SlotId, Error};
+
+    /// Builds a record with a distinct value in every byte position.
+    fn record() -> [u8; MsContainer::REC_LEN] {
+        let mut bytes = [0u8; MsContainer::REC_LEN];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        // The slot byte must be a valid slot ID.
+        bytes[2 * MsContainer::NAME_LEN] = SlotId::Signature.into();
+        bytes
+    }
+
+    #[test]
+    fn record_round_trip() {
+        let bytes = record();
+        let container = MsContainer::new(&bytes).expect("valid record");
+
+        assert_eq!(container.name[0], u16::from_le_bytes([0, 1]));
+        assert_eq!(container.name[39], u16::from_le_bytes([78, 79]));
+        assert_eq!(container.slot, SlotId::Signature);
+        assert_eq!(container.key_spec, 81);
+        assert_eq!(container.key_size_bits, u16::from_le_bytes([82, 83]));
+        assert_eq!(container.cert_fingerprint[0], 87);
+        assert_eq!(container.to_bytes(), bytes);
+    }
+
+    #[test]
+    fn record_wrong_length() {
+        let bytes = record();
+        assert_eq!(
+            MsContainer::new(&bytes[..bytes.len() - 1]).err(),
+            Some(Error::ParseError)
+        );
     }
 }
