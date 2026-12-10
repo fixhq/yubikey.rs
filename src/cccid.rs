@@ -70,7 +70,7 @@ impl CardId {
         Self(Generate::generate())
     }
 
-    /// Generate a random CCC Card ID from an [`Rng`]
+    /// Generate a random CCC Card ID from a [`CryptoRng`]
     pub fn generate_from_rng<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
         Self(Generate::generate_from_rng(rng))
     }

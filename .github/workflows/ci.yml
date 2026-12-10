@@ -23,7 +23,10 @@ jobs:
         # rust-toolchain.toml, the single place the compiler is pinned.
         run: rustup toolchain install --no-self-update
       - run: sudo apt-get install libpcsclite-dev
-      - run: cargo check --locked
+      - name: Check with default features
+        run: cargo check --locked --workspace --all-targets
+      - name: Check with all features
+        run: cargo check --locked --workspace --all-targets --all-features
 
   test:
     strategy:
@@ -43,8 +46,8 @@ jobs:
         # rust-toolchain.toml, the single place the compiler is pinned.
         run: rustup toolchain install --no-self-update
       - run: ${{ matrix.deps }}
-      - run: cargo build --locked --all --all-features --release
-      - run: cargo test --locked --all --all-features --release
+      - run: cargo build --locked --workspace --all-features --release
+      - run: cargo test --locked --workspace --all-features --release
 
   rustfmt:
     runs-on: ubuntu-latest
@@ -69,7 +72,28 @@ jobs:
         # rust-toolchain.toml, the single place the compiler is pinned.
         run: rustup toolchain install --no-self-update
       - run: sudo apt-get install libpcsclite-dev
-      - run: cargo clippy --locked --all --all-features -- -D warnings
+      - name: Clippy with default features
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Clippy with all features
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+  doc:
+    runs-on: ubuntu-latest
+    env:
+      # Build the docs the way docs.rs does (`--cfg docsrs`) and fail on any
+      # rustdoc warning, such as a broken intra-doc link. docs.rs uses nightly;
+      # RUSTC_BOOTSTRAP lets the pinned stable toolchain accept the same
+      # `feature(doc_cfg)` gate, so no second, unpinned compiler is needed.
+      RUSTC_BOOTSTRAP: 1
+      RUSTDOCFLAGS: "--cfg docsrs -D warnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Rust toolchain
+        # No arguments: installs the exact version and components named in
+        # rust-toolchain.toml, the single place the compiler is pinned.
+        run: rustup toolchain install --no-self-update
+      - run: sudo apt-get install libpcsclite-dev
+      - run: cargo doc --locked --workspace --lib --no-deps --all-features
 
   deny:
     runs-on: ubuntu-latest
