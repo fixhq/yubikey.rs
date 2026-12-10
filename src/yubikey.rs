@@ -133,6 +133,27 @@ pub struct Version {
 }
 
 impl Version {
+    /// Oldest firmware this library works with.
+    ///
+    /// 5.7 is the first firmware with AES-192 as the default management key
+    /// and the first with RSA 3072/4096, Ed25519 and X25519. Older firmware
+    /// relies on 3DES and has no fix for the ECDSA side channel in Yubico
+    /// advisory YSA-2024-03.
+    pub const MIN_SUPPORTED: Version = Version {
+        major: 5,
+        minor: 7,
+        patch: 0,
+    };
+
+    /// Is this firmware version supported by this library?
+    ///
+    /// Supported means [`Version::MIN_SUPPORTED`] or newer within the same
+    /// major version. A newer major version is refused until support for it
+    /// has been added, rather than assumed to behave the same.
+    pub fn is_supported(self) -> bool {
+        self.major == Self::MIN_SUPPORTED.major && self >= Self::MIN_SUPPORTED
+    }
+
     /// Parse a version from bytes
     pub fn new(bytes: [u8; 3]) -> Version {
         Version {
@@ -194,6 +215,8 @@ impl YubiKey {
     /// Open a connection to a YubiKey.
     ///
     /// Returns an error if more than one YubiKey is detected (or none at all).
+    /// If the only YubiKey found has firmware older than
+    /// [`Version::MIN_SUPPORTED`], the error is [`Error::UnsupportedFirmware`].
     ///
     /// NOTE: If multiple YubiKeys are connected, but we are only able to
     /// open one of them (e.g. because the other one is in use, and the
@@ -206,27 +229,38 @@ impl YubiKey {
     /// PC/SC readers.
     pub fn open() -> Result<Self> {
         let mut yubikey: Option<Self> = None;
+        let mut unsupported = None;
 
         let mut readers = Context::open()?;
         for reader in readers.iter()? {
-            if let Ok(yk_found) = reader.open() {
-                if let Some(yk_stored) = yubikey {
-                    // We found two YubiKeys, so we won't use either.
-                    // Don't reset them.
-                    let _ = yk_stored.disconnect(pcsc::Disposition::LeaveCard);
-                    let _ = yk_found.disconnect(pcsc::Disposition::LeaveCard);
+            match reader.open() {
+                Ok(yk_found) => {
+                    if let Some(yk_stored) = yubikey {
+                        // We found two YubiKeys, so we won't use either.
+                        // Don't reset them.
+                        let _ = yk_stored.disconnect(pcsc::Disposition::LeaveCard);
+                        let _ = yk_found.disconnect(pcsc::Disposition::LeaveCard);
 
-                    error!("multiple YubiKeys detected!");
-                    return Err(Error::PcscError { inner: None });
-                } else {
-                    yubikey = Some(yk_found);
+                        error!("multiple YubiKeys detected!");
+                        return Err(Error::PcscError { inner: None });
+                    } else {
+                        yubikey = Some(yk_found);
+                    }
                 }
+                // Remember this so the caller is told why the key was refused
+                // instead of "not found".
+                Err(e @ Error::UnsupportedFirmware { .. }) => {
+                    unsupported.get_or_insert(e);
+                }
+                Err(_) => (),
             }
         }
 
         if let Some(yubikey) = yubikey {
             // We found exactly one YubiKey that we could open, so we return it.
             Ok(yubikey)
+        } else if let Some(e) = unsupported {
+            Err(e)
         } else {
             error!("no YubiKey detected!");
             Err(Error::NotFound)
@@ -244,11 +278,15 @@ impl YubiKey {
                 Ok(yk) => yk,
                 Err(e) => {
                     // Save the first error we see that indicates we might have been able
-                    // to find a matching YubiKey.
+                    // to find a matching YubiKey: a reader that was busy, or a
+                    // YubiKey whose firmware is refused before its serial is read.
                     if open_error.is_none()
-                        && let Error::PcscError {
-                            inner: Some(pcsc::Error::SharingViolation),
-                        } = e
+                        && matches!(
+                            e,
+                            Error::PcscError {
+                                inner: Some(pcsc::Error::SharingViolation),
+                            } | Error::UnsupportedFirmware { .. }
+                        )
                     {
                         open_error = Some(e);
                     }
@@ -737,7 +775,14 @@ impl<'a> TryFrom<&'a Reader<'_>> for YubiKey {
             txn.select_piv_application()?;
 
             let v = txn.get_version()?;
-            let s = txn.get_serial(v)?;
+
+            // Fail closed before sending anything else to firmware this
+            // library has no code for.
+            if !v.is_supported() {
+                return Err(Error::UnsupportedFirmware { version: v });
+            }
+
+            let s = txn.get_serial()?;
             Ok((v, s))
         };
 
@@ -766,5 +811,69 @@ impl<'a> TryFrom<&'a Reader<'_>> for YubiKey {
                 Ok(yubikey)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Version;
+    use crate::Error;
+
+    fn version(major: u8, minor: u8, patch: u8) -> Version {
+        Version {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    #[test]
+    fn firmware_5_7_and_newer_5_x_is_supported() {
+        for supported in [
+            Version::MIN_SUPPORTED,
+            version(5, 7, 0),
+            version(5, 7, 4),
+            version(5, 8, 0),
+            version(5, 255, 255),
+        ] {
+            assert!(supported.is_supported(), "{supported}");
+        }
+    }
+
+    #[test]
+    fn older_firmware_is_refused() {
+        for unsupported in [
+            version(5, 6, 255),
+            version(5, 4, 3),
+            version(5, 2, 7),
+            version(5, 0, 0),
+            version(4, 3, 5),
+            version(4, 255, 255),
+            version(3, 5, 0),
+            version(0, 0, 0),
+        ] {
+            assert!(!unsupported.is_supported(), "{unsupported}");
+        }
+    }
+
+    /// An unknown future major version is refused rather than assumed to
+    /// behave like 5.x.
+    #[test]
+    fn newer_major_version_is_refused() {
+        assert!(!version(6, 0, 0).is_supported());
+        assert!(!version(6, 7, 0).is_supported());
+    }
+
+    #[test]
+    fn unsupported_firmware_error_names_both_versions() {
+        let message = Error::UnsupportedFirmware {
+            version: version(5, 4, 3),
+        }
+        .to_string();
+
+        assert_eq!(
+            message,
+            "unsupported YubiKey firmware 5.4.3 (5.7.0 or newer 5.x required)"
+        );
     }
 }

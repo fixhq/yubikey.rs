@@ -27,8 +27,8 @@ Support is defined by firmware version; see the
 README. In short:
 
 - Firmware 5.7 and 5.8 ([YubiKey 5] series): supported.
-- Older 5.x firmware and 4.x ([YubiKey 4] series): experimental.
-- NEO series: not supported.
+- Firmware 5.6 and older, including the [YubiKey 4] and NEO series: not
+  supported; the device is refused.
 
 ## Security Warning
 

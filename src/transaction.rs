@@ -7,7 +7,6 @@ use crate::{
     consts::{CB_BUF_MAX, CB_OBJ_MAX},
     error::{Error, Result},
     mgm::MgmKey,
-    otp,
     piv::{self, AlgorithmId, SlotId},
     serialization::*,
     yubikey::*,
@@ -241,55 +240,18 @@ impl<'tx> Transaction<'tx> {
     }
 
     /// Get YubiKey device serial number.
-    pub fn get_serial(&self, version: Version) -> Result<Serial> {
-        match version.major {
-            // YK4 requires switching to the YK applet to retrieve the serial
-            4 => {
-                self.select_application(
-                    otp::APPLET_ID,
-                    otp::APPLET_NAME,
-                    "failed selecting yk application",
-                )?;
+    pub fn get_serial(&self) -> Result<Serial> {
+        let response = Apdu::new(Ins::GetSerial).transmit(self, 0xFF)?;
 
-                let response = Apdu::new(0x01).p1(0x10).transmit(self, 0xFF)?;
-
-                if !response.is_success() {
-                    // TODO(tarcieri): still reselect the PIV applet in this case?
-                    error!(
-                        "failed retrieving serial number: {:04x}",
-                        response.status_words().code()
-                    );
-                    return Err(Error::GenericError);
-                }
-
-                // reselect the PIV applet
-                self.select_application(
-                    piv::APPLET_ID,
-                    piv::APPLET_NAME,
-                    "failed selecting application",
-                )?;
-
-                response.data().try_into()
-            }
-
-            // YK5 implements getting the serial as a PIV applet command (0xf8)
-            5 => {
-                let response = Apdu::new(Ins::GetSerial).transmit(self, 0xFF)?;
-
-                if !response.is_success() {
-                    error!(
-                        "failed retrieving serial number: {:04x}",
-                        response.status_words().code()
-                    );
-                    return Err(Error::GenericError);
-                }
-
-                response.data().try_into()
-            }
-
-            // Other versions unsupported
-            _ => Err(Error::NotSupported),
+        if !response.is_success() {
+            error!(
+                "failed retrieving serial number: {:04x}",
+                response.status_words().code()
+            );
+            return Err(Error::GenericError);
         }
+
+        response.data().try_into()
     }
 
     /// Read metadata
@@ -619,21 +581,10 @@ impl<'tx> Transaction<'tx> {
     #[cfg(feature = "untested")]
     pub fn write_config(
         &mut self,
-        version: Version,
         config: DeviceConfig,
         current_lock: Option<Lock>,
         new_lock: Option<Lock>,
     ) -> Result<()> {
-        if version
-            < (Version {
-                major: 5,
-                minor: 0,
-                patch: 0,
-            })
-        {
-            return Err(Error::NotSupported);
-        }
-
         let data = config.as_tlv(true, current_lock, new_lock)?;
 
         let response = Apdu::new(Ins::WriteConfig)

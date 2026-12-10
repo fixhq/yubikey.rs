@@ -50,12 +50,10 @@ pub mod mgm;
 mod mscmap;
 #[cfg(feature = "untested")]
 mod msroots;
-mod otp;
 pub mod piv;
 mod policy;
 pub mod reader;
 mod serialization;
-mod setting;
 mod transaction;
 mod yubikey;
 
@@ -69,7 +67,6 @@ pub use crate::{
     piv::Key,
     policy::{PinPolicy, TouchPolicy},
     reader::Context,
-    setting::{Setting, SettingSource},
     yubikey::{Serial, Version, YubiKey},
 };
 

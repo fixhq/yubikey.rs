@@ -31,7 +31,7 @@
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use crate::{
-    Error, Result, Version, YubiKey,
+    Error, Result, YubiKey,
     consts::{TAG_ADMIN_FLAGS_1, TAG_ADMIN_SALT, TAG_PROTECTED_MGM},
     metadata::{AdminData, ProtectedData},
     piv::{ManagementSlotId, SlotAlgorithmId},
@@ -49,7 +49,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 #[cfg(feature = "untested")]
 use {
     crate::{
-        Buffer, Serial,
+        Buffer, Serial, Version,
         consts::{
             CB_BUF_MAX, TAG_AUTO_EJECT_TIMEOUT, TAG_CHALRESP_TIMEOUT, TAG_CONFIG_LOCK,
             TAG_DEVICE_FLAGS, TAG_FORM_FACTOR, TAG_NFC_ENABLED, TAG_NFC_SUPPORTED, TAG_REBOOT,
@@ -138,25 +138,9 @@ impl From<MgmAlgorithmId> for u8 {
 }
 
 impl MgmAlgorithmId {
-    /// Get the default MGM key algorithm for the given YubiKey version.
-    fn default_for_version(version: Version) -> Self {
-        match version {
-            // Initial firmware versions default to 3DES.
-            Version { major: ..=4, .. }
-            | Version {
-                major: 5,
-                minor: ..=6,
-                ..
-            } => Self::ThreeDes,
-            // Firmware 5.7.0 and above default to AES-192.
-            Version {
-                major: 5,
-                minor: 7..,
-                ..
-            }
-            | Version { major: 6.., .. } => Self::Aes192,
-        }
-    }
+    /// Default management key algorithm on every supported firmware
+    /// ([`crate::Version::MIN_SUPPORTED`] and newer).
+    const DEFAULT: Self = Self::Aes192;
 
     /// Looks up the algorithm for the given Yubikey's current management key.
     fn query(txn: &Transaction<'_>) -> Result<Self> {
@@ -167,8 +151,6 @@ impl MgmAlgorithmId {
                 // non-management algorithm back from the Yubikey is invalid.
                 _ => Err(Error::InvalidObject),
             },
-            // Firmware versions without `GET METADATA` only support 3DES.
-            Err(Error::NotSupported) => Ok(MgmAlgorithmId::ThreeDes),
             // `Error::AlgorithmError` only occurs when a new algorithm is encountered.
             Err(Error::AlgorithmError) => Err(Error::NotSupported),
             // Raise other errors as-is.
@@ -225,11 +207,10 @@ impl MgmKey {
         Ok(Self(kind))
     }
 
-    /// Generates a random MGM key using the preferred algorithm for the given Yubikey's
-    /// firmware version.
-    pub fn generate_for(yubikey: &YubiKey, rng: &mut impl TryCryptoRng) -> Result<Self> {
-        let alg = MgmAlgorithmId::default_for_version(yubikey.version());
-        Self::generate(alg, rng)
+    /// Generates a random MGM key using the default algorithm of the given YubiKey's
+    /// firmware, which is AES-192 on every supported version.
+    pub fn generate_for(_yubikey: &YubiKey, rng: &mut impl TryCryptoRng) -> Result<Self> {
+        Self::generate(MgmAlgorithmId::DEFAULT, rng)
     }
 
     /// Parses an MGM key from the given byte slice.
@@ -258,29 +239,21 @@ impl MgmKey {
     /// to select the correct algorithm when the key length is ambiguous.
     ///
     /// For 16-byte and 32-byte keys, the algorithm is unambiguous (AES-128 and AES-256).
-    /// For 24-byte keys, firmware <= 5.6 selects 3DES and firmware >= 5.7 selects AES-192.
-    pub fn from_bytes_for(bytes: impl AsRef<[u8]>, yubikey: &YubiKey) -> Result<Self> {
+    /// A 24-byte key is taken to be AES-192, the default on every supported firmware.
+    pub fn from_bytes_for(bytes: impl AsRef<[u8]>, _yubikey: &YubiKey) -> Result<Self> {
         let len = bytes.as_ref().len();
         match len {
             16 => Self::parse_key(MgmAlgorithmId::Aes128, bytes),
-            24 => {
-                let alg = MgmAlgorithmId::default_for_version(yubikey.version());
-                Self::parse_key(alg, bytes)
-            }
+            24 => Self::parse_key(MgmAlgorithmId::DEFAULT, bytes),
             32 => Self::parse_key(MgmAlgorithmId::Aes256, bytes),
             _ => Err(Error::ParseError),
         }
     }
 
-    /// Gets the default management key for the given Yubikey's firmware version.
-    ///
-    /// Returns an error if the Yubikey's default algorithm is unsupported.
-    pub fn get_default(yubikey: &YubiKey) -> Result<Self> {
-        match MgmAlgorithmId::default_for_version(yubikey.version()) {
-            MgmAlgorithmId::ThreeDes => Ok(Self(MgmKeyKind::Tdes(DEFAULT_MGM_KEY.into()))),
-            MgmAlgorithmId::Aes192 => Ok(Self(MgmKeyKind::Aes192(DEFAULT_MGM_KEY.into()))),
-            _ => Err(Error::NotSupported),
-        }
+    /// Gets the factory default management key for the given YubiKey's firmware
+    /// version, which is an AES-192 key on every supported version.
+    pub fn get_default(_yubikey: &YubiKey) -> Result<Self> {
+        Ok(Self(MgmKeyKind::Aes192(DEFAULT_MGM_KEY.into())))
     }
 
     /// Resets the management key for the given YubiKey to the default value for that
@@ -670,12 +643,11 @@ impl Manager {
         current_lock: Option<Lock>,
         new_lock: Option<Lock>,
     ) -> Result<()> {
-        let version = self.client.version;
         let mut txn = self.begin_transaction()?;
 
         let mut info = txn.read_config()?;
         update(&mut info.config);
-        txn.write_config(version, info.config, current_lock, new_lock)
+        txn.write_config(info.config, current_lock, new_lock)
     }
 
     /// Enable YubiHSM applet

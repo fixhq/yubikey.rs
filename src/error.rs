@@ -30,6 +30,7 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+use crate::yubikey::Version;
 use std::fmt::{self, Display};
 
 /// Result type with [`Error`].
@@ -96,6 +97,13 @@ pub enum Error {
     /// Size error
     SizeError,
 
+    /// The YubiKey's firmware is outside the range this library supports
+    /// (see [`Version::MIN_SUPPORTED`]).
+    UnsupportedFirmware {
+        /// Firmware version reported by the device
+        version: Version,
+    },
+
     /// Wrong PIN
     WrongPin {
         /// Number of tries remaining
@@ -157,6 +165,11 @@ impl Error {
             Error::PinLocked => f.write_str("PIN locked"),
             Error::RangeError => f.write_str("range error"),
             Error::SizeError => f.write_str("size error"),
+            Error::UnsupportedFirmware { version } => f.write_fmt(format_args!(
+                "unsupported YubiKey firmware {version} ({} or newer {}.x required)",
+                Version::MIN_SUPPORTED,
+                Version::MIN_SUPPORTED.major
+            )),
             Error::WrongPin { .. } => f.write_str("wrong pin"),
         }
     }

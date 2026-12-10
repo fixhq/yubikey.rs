@@ -50,11 +50,10 @@ use crate::{
     mgm::MgmAlgorithmId,
     policy::{PinPolicy, TouchPolicy},
     serialization::*,
-    setting,
     yubikey::YubiKey,
 };
 use elliptic_curve::{PublicKey, sec1::Sec1Point as EcPublicKey};
-use log::{debug, error, warn};
+use log::{debug, error};
 use p256::NistP256;
 use p384::NistP384;
 use rsa::{BoxedUint, PublicKey as RsaPublicKey, pkcs8::EncodePublicKey};
@@ -618,69 +617,6 @@ pub fn generate(
     pin_policy: PinPolicy,
     touch_policy: TouchPolicy,
 ) -> Result<SubjectPublicKeyInfoOwned> {
-    // Keygen messages
-    // TODO(tarcieri): extract these into an I18N-handling type?
-    const SZ_SETTING_ROCA: &str = "Enable_Unsafe_Keygen_ROCA";
-    const SZ_ROCA_ALLOW_USER: &str =
-        "was permitted by an end-user configuration setting, but is not recommended.";
-    const SZ_ROCA_ALLOW_ADMIN: &str =
-        "was permitted by an administrator configuration setting, but is not recommended.";
-    const SZ_ROCA_BLOCK_USER: &str = "was blocked due to an end-user configuration setting.";
-    const SZ_ROCA_BLOCK_ADMIN: &str = "was blocked due to an administrator configuration setting.";
-    const SZ_ROCA_DEFAULT: &str = "was blocked by default because the generated key would be factorable (CVE-2017-15361, ROCA).  Set Enable_Unsafe_Keygen_ROCA=1 to override, which is strongly discouraged.";
-
-    slot.ensure_key_slot()?;
-
-    let setting_roca: setting::Setting;
-
-    match algorithm {
-        AlgorithmId::Rsa1024
-        | AlgorithmId::Rsa2048
-        | AlgorithmId::Rsa3072
-        | AlgorithmId::Rsa4096
-            if yubikey.version.major == 4
-                && (yubikey.version.minor < 3
-                    || yubikey.version.minor == 3 && (yubikey.version.patch < 5)) =>
-        {
-            // Default to denying RSA keygen on ROCA-affected firmware: keys
-            // generated here are practically factorable from the public key
-            // (CVE-2017-15361). Generation requires an explicit opt-in
-            // (Enable_Unsafe_Keygen_ROCA=1) rather than an opt-out.
-            setting_roca = setting::Setting::get(SZ_SETTING_ROCA, false);
-
-            let psz_msg = match setting_roca.source {
-                setting::SettingSource::User => {
-                    if setting_roca.value {
-                        SZ_ROCA_ALLOW_USER
-                    } else {
-                        SZ_ROCA_BLOCK_USER
-                    }
-                }
-                setting::SettingSource::Admin => {
-                    if setting_roca.value {
-                        SZ_ROCA_ALLOW_ADMIN
-                    } else {
-                        SZ_ROCA_BLOCK_ADMIN
-                    }
-                }
-                _ => SZ_ROCA_DEFAULT,
-            };
-
-            warn!(
-                "YubiKey serial number {} is affected by vulnerability CVE-2017-15361 \
-                 (ROCA) and should be replaced. On-chip key generation {}  See \
-                 YSA-2017-01 <https://www.yubico.com/support/security-advisories/ysa-2017-01/> \
-                 for additional information on device replacement and mitigation assistance",
-                yubikey.serial, psz_msg
-            );
-
-            if !setting_roca.value {
-                return Err(Error::NotSupported);
-            }
-        }
-        _ => (),
-    }
-
     let txn = yubikey.begin_transaction()?;
 
     let templ = [0, Ins::GenerateAsymmetric.code(), 0, slot.into()];
