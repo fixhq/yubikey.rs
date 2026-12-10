@@ -1,0 +1,8 @@
+# Exact compiler used for local development and CI.
+# Bumped by hand when a new stable Rust is released (no Dependabot or Renovate).
+# Keep in step with `rust-version` in Cargo.toml and cli/Cargo.toml and with the
+# toolchain versions in .github/workflows/ci.yml.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
