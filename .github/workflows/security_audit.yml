@@ -8,6 +8,10 @@ on:
   schedule:
     - cron: "0 0 * * *"
 
+# Least privilege: every job only needs to read the repository.
+permissions:
+  contents: read
+
 jobs:
   security_audit:
     name: Security Audit

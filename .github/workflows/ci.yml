@@ -5,6 +5,10 @@ on:
   push:
     branches: main
 
+# Least privilege: every job only needs to read the repository.
+permissions:
+  contents: read
+
 env:
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: "-Dwarnings"
