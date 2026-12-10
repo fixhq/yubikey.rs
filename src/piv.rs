@@ -1025,9 +1025,70 @@ pub fn sign_data(
     txn.authenticated_command(raw_in, algorithm, key, false)
 }
 
-/// Decrypt data using a PIV key.
+/// Run the raw RSA private-key operation on `ciphertext` and return the
+/// result **with its padding still on**.
+///
+/// The output is a block the size of the key's modulus that still carries the
+/// padding the sender applied (OAEP or PKCS#1 v1.5). It is not the plaintext.
+///
+/// # Removing the padding is the caller's job, and it is easy to get wrong
+///
+/// If the code that strips the padding lets an attacker tell valid padding
+/// from invalid, through a different error, a different response or a
+/// measurable difference in timing, the YubiKey can be used to decrypt or sign
+/// messages of the attacker's choosing (Bleichenbacher's attack and its
+/// descendants). Use a vetted constant-time implementation, prefer OAEP over
+/// PKCS#1 v1.5, and treat every failure the same way.
+///
+/// `algorithm` must be one of the RSA algorithms; anything else is refused
+/// with [`Error::AlgorithmError`]. For elliptic curve keys use
+/// [`key_agreement`].
 #[cfg(feature = "untested")]
-pub fn decrypt_data(
+pub fn rsa_decrypt_raw(
+    yubikey: &mut YubiKey,
+    ciphertext: &[u8],
+    algorithm: AlgorithmId,
+    key: SlotId,
+) -> Result<Buffer> {
+    match algorithm {
+        AlgorithmId::Rsa2048 | AlgorithmId::Rsa3072 | AlgorithmId::Rsa4096 => (),
+        _ => return Err(Error::AlgorithmError),
+    }
+
+    private_key_operation(yubikey, ciphertext, algorithm, key)
+}
+
+/// Run a Diffie-Hellman key agreement between the key in `key` and
+/// `peer_public_key`, and return the raw shared secret.
+///
+/// `peer_public_key` is an uncompressed SEC1 point (65 bytes for P-256, 97
+/// for P-384) or a 32-byte X25519 public key.
+///
+/// The shared secret is not a key. Feed it through a key derivation function
+/// (for example HKDF, together with both public keys) before using it, and do
+/// not use it directly for encryption.
+///
+/// `algorithm` must be `EccP256`, `EccP384` or `X25519`; anything else is
+/// refused with [`Error::AlgorithmError`]. For RSA keys use
+/// [`rsa_decrypt_raw`].
+#[cfg(feature = "untested")]
+pub fn key_agreement(
+    yubikey: &mut YubiKey,
+    peer_public_key: &[u8],
+    algorithm: AlgorithmId,
+    key: SlotId,
+) -> Result<Buffer> {
+    match algorithm {
+        AlgorithmId::EccP256 | AlgorithmId::EccP384 | AlgorithmId::X25519 => (),
+        _ => return Err(Error::AlgorithmError),
+    }
+
+    private_key_operation(yubikey, peer_public_key, algorithm, key)
+}
+
+/// Shared implementation of [`rsa_decrypt_raw`] and [`key_agreement`].
+#[cfg(feature = "untested")]
+fn private_key_operation(
     yubikey: &mut YubiKey,
     input: &[u8],
     algorithm: AlgorithmId,
