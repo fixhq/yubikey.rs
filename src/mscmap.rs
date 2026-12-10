@@ -79,29 +79,47 @@ impl MsContainer {
     const CERT_FINGERPRINT_LEN: usize = 20;
 
     /// Read MS Container Map records.
+    ///
+    /// Returns an empty list if no container map is stored. A container map
+    /// that is stored but cannot be understood is [`Error::InvalidObject`],
+    /// not an empty list.
     pub fn read_mscmap(yubikey: &mut YubiKey) -> Result<Vec<Self>> {
         let txn = yubikey.begin_transaction()?;
-        let response = txn.fetch_object(OBJ_MSCMAP)?;
-        let mut containers = vec![];
 
-        let (_, tlv) = match Tlv::parse(&response) {
-            Ok(res) => res,
-            Err(_) => {
-                // TODO(tarcieri): is this really OK?
-                return Ok(containers);
-            }
+        let response = match txn.fetch_object(OBJ_MSCMAP) {
+            Ok(response) => response,
+            Err(Error::NotFound) => return Ok(vec![]),
+            Err(e) => return Err(e),
         };
 
-        if tlv.tag != TAG_MSCMAP {
-            // TODO(tarcieri): yubico-piv-tool returned success here? should we?
+        Self::parse_mscmap(&response)
+    }
+
+    /// Parse the contents of the container map object.
+    fn parse_mscmap(object: &[u8]) -> Result<Vec<Self>> {
+        // An object that was cleared comes back empty.
+        if object.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let (rest, tlv) = Tlv::parse(object).map_err(|_| Error::InvalidObject)?;
+
+        if !rest.is_empty() || tlv.tag != TAG_MSCMAP {
             return Err(Error::InvalidObject);
         }
 
-        for chunk in tlv.value.as_chunks::<{ Self::REC_LEN }>().0 {
-            containers.push(MsContainer::new(chunk)?);
+        // Whole records only: a partial record at the end means the map is
+        // damaged.
+        let (records, partial) = tlv.value.as_chunks::<{ Self::REC_LEN }>();
+
+        if !partial.is_empty() {
+            return Err(Error::InvalidObject);
         }
 
-        Ok(containers)
+        records
+            .iter()
+            .map(|record| MsContainer::new(record))
+            .collect()
     }
 
     /// Write MS Container Map records.
@@ -169,26 +187,24 @@ impl MsContainer {
         String::from_utf16(&self.name).map_err(|_| Error::ParseError)
     }
 
-    /// Serialize a container record as a byte size.
+    /// Serialize a container record.
     pub fn to_bytes(&self) -> [u8; Self::REC_LEN] {
-        // TODO(tarcieri): use array instead of `Vec`
-        let mut bytes = Vec::with_capacity(Self::REC_LEN);
+        let mut bytes = [0u8; Self::REC_LEN];
+        let (name, fields) = bytes.split_at_mut(2 * Self::NAME_LEN);
 
-        for unit in &self.name {
-            bytes.extend_from_slice(&unit.to_le_bytes());
+        for (chunk, unit) in name.as_chunks_mut::<2>().0.iter_mut().zip(&self.name) {
+            *chunk = unit.to_le_bytes();
         }
 
-        bytes.push(self.slot.into());
-        bytes.push(self.key_spec);
-        bytes.extend_from_slice(&self.key_size_bits.to_le_bytes());
-        bytes.push(self.flags);
-        bytes.push(self.pin_id);
-        bytes.push(self.associated_echd_container);
-        bytes.extend_from_slice(&self.cert_fingerprint);
+        fields[0] = self.slot.into();
+        fields[1] = self.key_spec;
+        fields[2..4].copy_from_slice(&self.key_size_bits.to_le_bytes());
+        fields[4] = self.flags;
+        fields[5] = self.pin_id;
+        fields[6] = self.associated_echd_container;
+        fields[7..].copy_from_slice(&self.cert_fingerprint);
+
         bytes
-            .as_slice()
-            .try_into()
-            .expect("should be REC_LEN-sized")
     }
 }
 
@@ -228,6 +244,49 @@ mod tests {
         assert_eq!(container.key_size_bits, u16::from_le_bytes([82, 83]));
         assert_eq!(container.cert_fingerprint[0], 87);
         assert_eq!(container.to_bytes(), bytes);
+    }
+
+    /// The container map object: one `81` TLV holding whole records.
+    fn map_object(records: usize, extra: &[u8]) -> Vec<u8> {
+        let mut value = Vec::new();
+        for _ in 0..records {
+            value.extend_from_slice(&record());
+        }
+        value.extend_from_slice(extra);
+
+        let mut object = vec![0x81, 0x82, (value.len() >> 8) as u8, value.len() as u8];
+        object.extend_from_slice(&value);
+        object
+    }
+
+    #[test]
+    fn container_map_is_parsed() {
+        assert_eq!(MsContainer::parse_mscmap(&[]).map(|map| map.len()), Ok(0));
+
+        let map = MsContainer::parse_mscmap(&map_object(2, &[])).expect("two records");
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[1].to_bytes(), record());
+    }
+
+    /// A damaged map is an error, not an empty or shortened list.
+    #[test]
+    fn damaged_container_map_is_refused() {
+        let invalid =
+            |object: &[u8]| MsContainer::parse_mscmap(object).err() == Some(Error::InvalidObject);
+
+        // A partial record after the whole ones.
+        assert!(invalid(&map_object(1, &[0x00; 10])));
+
+        // Wrong tag.
+        let mut wrong_tag = map_object(1, &[]);
+        wrong_tag[0] = 0x82;
+        assert!(invalid(&wrong_tag));
+
+        // Bytes after the map, and a length that runs past the data.
+        let mut trailing = map_object(1, &[]);
+        trailing.push(0x00);
+        assert!(invalid(&trailing));
+        assert!(invalid(&map_object(1, &[])[..50]));
     }
 
     #[test]

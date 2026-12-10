@@ -25,7 +25,6 @@ pub struct YubiKeyCli {
 impl YubiKeyCli {
     /// Run the underlying command type or print usage info and exit
     pub fn run(&self) {
-        // TODO(tarcieri): make this more configurable
         terminal::set_color_choice(ColorChoice::Auto);
 
         // Only show logs if `RUST_LOG` is set

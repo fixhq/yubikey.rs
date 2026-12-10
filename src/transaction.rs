@@ -468,8 +468,6 @@ impl<'tx> Transaction<'tx> {
     ///
     /// This is the common backend for all public key encryption and signing
     /// operations.
-    // TODO(tarcieri): refactor this to be less gross/coupled.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn authenticated_command(
         &self,
         sign_in: &[u8],
@@ -552,7 +550,9 @@ impl<'tx> Transaction<'tx> {
 
             match sw {
                 StatusWords::Success | StatusWords::BytesRemaining { .. } => (),
-                // TODO(tarcieri): is this really OK?
+                // The card refused the command. That is a result, not a
+                // transport failure: it is handed back with its status words,
+                // and every caller checks them before using the data.
                 _ => return Ok(Response::new(sw, core::mem::take(&mut *out_data))),
             }
 

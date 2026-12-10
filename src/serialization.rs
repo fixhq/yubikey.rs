@@ -34,8 +34,6 @@ use crate::{Buffer, Error, ObjectId, Result, consts::CB_OBJ_TAG_MIN};
 
 pub const OBJ_DISCOVERY: u32 = 0x7e;
 
-// TODO(tarcieri): refactor these into better serializers/message builders
-
 /// A Type-Length-Value object that has been parsed from a buffer.
 pub(crate) struct Tlv<'a> {
     pub(crate) tag: u8,

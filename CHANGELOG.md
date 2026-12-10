@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependencies Upgraded 2026-12-09: `rsa 0.10.0` (final release) and `ecdsa 0.17.1` (`0.17.0` was yanked); all requirements now name full versions
 - MSRV is now 1.100
 - 2024 edition upgrade
+- Fix: `MsRoots::read` and `MsContainer::read_mscmap` return "nothing stored" only when nothing is stored. A file or map that is incomplete or damaged is `Error::InvalidObject`, where it used to be reported as absent or shortened, and a missing first object is no longer an error. `MsRoots::new` returns `MsRoots` directly, since it cannot fail
 - Fix: `YubiKey::authenticate` takes the card's replies apart with the TLV parser and refuses any reply that is not exactly the expected field, with `Error::AuthenticationError`. It used to read them at fixed offsets without checking tags or lengths
 - `Disposition` is re-exported from `pcsc`, so `YubiKey::disconnect` can be called without depending on that crate, and its documentation says when leaving the card un-reset is safe
 - Fix: Slot metadata and device information are parsed strictly: bytes left over after the last field, or a known field of the wrong size, give `Error::ParseError`, where parsing used to stop quietly at the first thing it could not read. The `nom` dependency is dropped

@@ -1271,9 +1271,9 @@ pub(crate) fn read_public_key(
     input: &[u8],
     skip_asn1_tag: bool,
 ) -> Result<SubjectPublicKeyInfoOwned> {
-    // TODO(str4d): Response is wrapped in an ASN.1 TLV:
-    //
-    //    0x7f 0x49 -> Application | Constructed | 0x49
+    // When it comes from `GENERATE`, the key is wrapped in an ASN.1 TLV with
+    // the two-byte tag 0x7f 0x49 (application, constructed, 0x49), which
+    // `skip_asn1_tag` steps over. Slot metadata carries the key without it.
     match algorithm {
         AlgorithmId::X25519 | AlgorithmId::Ed25519 => {
             // 2-byte ASN.1 tag, 1-byte length (because all supported EC pubkey lengths

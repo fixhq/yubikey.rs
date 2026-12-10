@@ -290,7 +290,6 @@ fn select_only<T>(
 ///
 /// The PIN is never stored: [`YubiKey::verify_pin`] sends it to the device and
 /// keeps no copy, so nothing here holds it after the call returns.
-// TODO(tarcieri): reduce coupling to internal fields via `pub(crate)`
 pub struct YubiKey {
     pub(crate) card: Connection,
     pub(crate) name: String,
@@ -441,7 +440,6 @@ impl YubiKey {
     /// See [`Transaction::ensure_piv_selected`] for why the selection is
     /// checked every time.
     pub(crate) fn begin_transaction(&mut self) -> Result<Transaction<'_>> {
-        // TODO(tarcieri): reconnect support
         let txn = self.card.transaction()?;
         txn.ensure_piv_selected()?;
         Ok(txn)

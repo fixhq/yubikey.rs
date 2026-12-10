@@ -808,7 +808,6 @@ impl DeviceInfo {
                     Version::parse(tlv.value)?;
                 }
 
-                // TODO(baloo): implement config lock
                 // New unsupported tags
                 _ => (),
             }

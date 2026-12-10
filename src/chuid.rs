@@ -96,8 +96,9 @@ impl ChuId {
             .expect("should be UUID-sized")
     }
 
-    /// Return expiration date component of CHUID
-    // TODO(tarcieri): parse expiration?
+    /// Return expiration date component of CHUID.
+    ///
+    /// These are the eight bytes as stored: the date in ASCII, `YYYYMMDD`.
     pub fn expiration(&self) -> [u8; Self::EXPIRATION_SIZE] {
         self.0[CHUID_EXPIRATION_OFFS..(CHUID_EXPIRATION_OFFS + Self::EXPIRATION_SIZE)]
             .try_into()

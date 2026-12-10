@@ -43,7 +43,8 @@ impl Context {
         let Self { ctx, reader_names } = self;
 
         let reader_cstrs: Vec<_> = {
-            // TODO(tarcieri): better error?
+            // The lock is only poisoned if another thread panicked while
+            // holding the PC/SC context.
             let c = ctx.lock().map_err(|_| Error::GenericError)?;
 
             // ensure PC/SC context is valid
@@ -74,13 +75,15 @@ pub struct Reader<'ctx> {
 impl<'ctx> Reader<'ctx> {
     /// Create a new reader from its name and context.
     fn new(name: &'ctx CStr, ctx: Arc<Mutex<pcsc::Context>>) -> Self {
-        // TODO(tarcieri): open devices, determine they're YubiKeys, get serial?
         Self { name, ctx }
     }
 
-    /// Get this reader's name.
+    /// Get this reader's name, for display.
+    ///
+    /// Reader names are normally ASCII. Bytes that are not valid UTF-8 are
+    /// replaced, which only affects what is shown: connecting to the reader
+    /// uses the name exactly as PC/SC reported it.
     pub fn name(&self) -> Cow<'_, str> {
-        // TODO(tarcieri): is lossy ok here? try to avoid lossiness?
         self.name.to_string_lossy()
     }
 
@@ -91,7 +94,7 @@ impl<'ctx> Reader<'ctx> {
 
     /// Connect to this reader, returning its `pcsc::Card`.
     pub(crate) fn connect(&self) -> Result<pcsc::Card> {
-        // TODO(tarcieri): better error?
+        // See `Context::iter` for when this lock can fail.
         let ctx = self.ctx.lock().map_err(|_| Error::GenericError)?;
         Ok(ctx.connect(self.name, pcsc::ShareMode::Shared, pcsc::Protocols::T1)?)
     }

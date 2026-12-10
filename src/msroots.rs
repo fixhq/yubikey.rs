@@ -31,11 +31,10 @@
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use crate::{
-    Error, Result, YubiKey,
+    Buffer, Error, Result, YubiKey,
     consts::{CB_OBJ_MAX, CB_OBJ_TAG_MAX},
     serialization::*,
 };
-use log::error;
 
 const OBJ_MSROOTS1: u32 = 0x005f_ff11;
 #[allow(dead_code)]
@@ -60,49 +59,68 @@ const TAG_MSROOTS_MID: u8 = 0x83;
 pub struct MsRoots(Vec<u8>);
 
 impl MsRoots {
-    /// Initialize a local certificate struct from the given bytebuffer
-    pub fn new(msroots: impl AsRef<[u8]>) -> Result<Self> {
-        Ok(MsRoots(msroots.as_ref().into()))
+    /// Wrap the contents of an `msroots` file.
+    pub fn new(msroots: impl AsRef<[u8]>) -> Self {
+        MsRoots(msroots.as_ref().into())
     }
 
-    /// Read `msroots` file from YubiKey
+    /// Read `msroots` file from YubiKey.
+    ///
+    /// Returns `Ok(None)` if no file is stored. A file that is stored but
+    /// incomplete or malformed is [`Error::InvalidObject`], not `None`.
     pub fn read(yubikey: &mut YubiKey) -> Result<Option<Self>> {
         let txn = yubikey.begin_transaction()?;
 
-        // allocate first page
+        // The file is spread over up to five objects, read in order.
+        Self::assemble((OBJ_MSROOTS1..=OBJ_MSROOTS5).map(|object_id| txn.fetch_object(object_id)))
+    }
+
+    /// Joins the chunks of an `msroots` file.
+    ///
+    /// `objects` yields the result of fetching each object in turn. Every
+    /// chunk but the last is tagged "more follows"; the last is tagged "end".
+    /// Reading stops at the end chunk.
+    fn assemble(objects: impl IntoIterator<Item = Result<Buffer>>) -> Result<Option<Self>> {
         let mut data = Vec::with_capacity(CB_OBJ_MAX);
 
-        // Inclusive range: the write side stores up to 5 objects
-        // (OBJ_MSROOTS1..=OBJ_MSROOTS5), so the final slot must be read too;
-        // an exclusive range silently truncates a 5-object truststore. The
-        // OBJ_MSROOTS5 guard below enforces that the last slot is an END chunk.
-        for object_id in OBJ_MSROOTS1..=OBJ_MSROOTS5 {
-            let buf = txn.fetch_object(object_id)?;
+        for (index, object) in objects.into_iter().enumerate() {
+            let first = index == 0;
 
-            let (_, tlv) = match Tlv::parse(&buf) {
-                Ok(res) => res,
-                Err(_) => return Ok(None),
+            let object = match object {
+                Ok(object) => object,
+                // Nothing in the first object: no file is stored.
+                Err(Error::NotFound) if first => return Ok(None),
+                // A later object is missing: the file stops mid-way.
+                Err(Error::NotFound) => return Err(Error::InvalidObject),
+                Err(e) => return Err(e),
             };
 
-            if (TAG_MSROOTS_MID != tlv.tag || OBJ_MSROOTS5 == object_id)
-                && (TAG_MSROOTS_END != tlv.tag)
-            {
-                // the current object doesn't contain a valid part of a msroots file
+            // A cleared object comes back empty.
+            if object.is_empty() {
+                return if first {
+                    Ok(None)
+                } else {
+                    Err(Error::InvalidObject)
+                };
+            }
 
-                // treat condition as object isn't found
-                return Ok(None);
+            let (rest, tlv) = Tlv::parse(&object).map_err(|_| Error::InvalidObject)?;
+
+            if !rest.is_empty() {
+                return Err(Error::InvalidObject);
             }
 
             data.extend_from_slice(tlv.value);
 
-            if tlv.tag == TAG_MSROOTS_END {
-                break;
+            match tlv.tag {
+                TAG_MSROOTS_END => return Ok(Some(MsRoots::new(&data))),
+                TAG_MSROOTS_MID => (),
+                _ => return Err(Error::InvalidObject),
             }
         }
 
-        MsRoots::new(&data)
-            .map(Some)
-            .inspect_err(|e| error!("error parsing msroots: {:?}", e))
+        // Every object said "more follows", including the last one there is.
+        Err(Error::InvalidObject)
     }
 
     /// Write `msroots` file to YubiKey
@@ -158,5 +176,81 @@ impl MsRoots {
 impl AsRef<[u8]> for MsRoots {
     fn as_ref(&self) -> &[u8] {
         self.0.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MsRoots;
+    use crate::{Buffer, Error, Result};
+
+    fn chunk(tag: u8, value: &[u8]) -> Result<Buffer> {
+        let mut object = vec![tag, value.len() as u8];
+        object.extend_from_slice(value);
+        Ok(Buffer::new(object))
+    }
+
+    fn assemble(objects: Vec<Result<Buffer>>) -> Result<Option<Vec<u8>>> {
+        MsRoots::assemble(objects).map(|file| file.map(|file| file.as_ref().to_vec()))
+    }
+
+    const MORE: u8 = 0x83;
+    const END: u8 = 0x82;
+
+    #[test]
+    fn no_file_stored() {
+        assert_eq!(assemble(vec![Err(Error::NotFound)]), Ok(None));
+        assert_eq!(assemble(vec![Ok(Buffer::new(vec![]))]), Ok(None));
+    }
+
+    #[test]
+    fn chunks_are_joined_up_to_the_end_chunk() {
+        assert_eq!(
+            assemble(vec![chunk(END, &[1, 2, 3])]),
+            Ok(Some(vec![1, 2, 3]))
+        );
+
+        assert_eq!(
+            assemble(vec![
+                chunk(MORE, &[1, 2]),
+                chunk(MORE, &[3]),
+                chunk(END, &[4, 5]),
+                // Left over from an older, longer file: not read.
+                chunk(END, &[9, 9]),
+            ]),
+            Ok(Some(vec![1, 2, 3, 4, 5]))
+        );
+    }
+
+    /// A file that stops mid-way or is damaged is an error, not "no file".
+    #[test]
+    fn incomplete_or_damaged_file_is_refused() {
+        for objects in [
+            // "More follows", then nothing.
+            vec![chunk(MORE, &[1, 2]), Err(Error::NotFound)],
+            vec![chunk(MORE, &[1, 2]), Ok(Buffer::new(vec![]))],
+            // Every object says "more follows".
+            vec![chunk(MORE, &[1]), chunk(MORE, &[2])],
+            // Unknown tag.
+            vec![chunk(0x84, &[1, 2])],
+            // Length runs past the data, and bytes after the chunk.
+            vec![Ok(Buffer::new(vec![END, 0x05, 0x01]))],
+            vec![Ok(Buffer::new(vec![END, 0x01, 0x01, 0x00]))],
+        ] {
+            assert_eq!(assemble(objects), Err(Error::InvalidObject));
+        }
+    }
+
+    /// A read failure is reported as what it is.
+    #[test]
+    fn read_failure_is_passed_on() {
+        assert_eq!(
+            assemble(vec![Err(Error::AuthenticationError)]),
+            Err(Error::AuthenticationError)
+        );
+        assert_eq!(
+            assemble(vec![chunk(MORE, &[1]), Err(Error::GenericError)]),
+            Err(Error::GenericError)
+        );
     }
 }
