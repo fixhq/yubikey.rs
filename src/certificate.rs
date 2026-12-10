@@ -280,8 +280,9 @@ pub mod yubikey_signer {
         asn1::{Any, OctetString},
         oid::db::rfc5912,
     };
+    use log::error;
     use sha2::{Digest, Sha256, Sha384};
-    use signature::Keypair;
+    use signature::{Keypair, Verifier};
     use std::{cell::RefCell, fmt, io::Write, marker::PhantomData};
     use x509_cert::spki::{
         self, AlgorithmIdentifierOwned, DynSignatureAlgorithmIdentifier, EncodePublicKey,
@@ -302,7 +303,8 @@ pub mod yubikey_signer {
         type VerifyingKey: EncodePublicKey
             + DynSignatureAlgorithmIdentifier
             + Clone
-            + From<Self::PublicKey>;
+            + From<Self::PublicKey>
+            + Verifier<Self::Signature>;
         /// Public key type used to load the SPKI formatted key
         type PublicKey: for<'a> TryFrom<SubjectPublicKeyInfoRef<'a>, Error = spki::Error>;
 
@@ -502,7 +504,33 @@ pub mod yubikey_signer {
         }
     }
 
+    /// Checks a signature produced by the device against the public key the
+    /// caller said the slot holds.
+    ///
+    /// The device signs with whatever key is in the slot. If that is not the
+    /// key the caller described (wrong slot, wrong key type, a stale public
+    /// key), the signature is useless, and a certificate built from it could
+    /// never be verified. Catch that here, before the signature is used.
+    pub(crate) fn verify_device_signature<KT: KeyType>(
+        public_key: &KT::VerifyingKey,
+        msg: &[u8],
+        signature: &KT::Signature,
+    ) -> SigResult<()> {
+        public_key.verify(msg, signature).map_err(|_| {
+            error!(
+                "the signature returned by the device does not verify under the given public \
+                 key; the slot may hold a different key"
+            );
+            signature::Error::from_source(Error::KeyError)
+        })
+    }
+
     impl<KT: KeyType> signature::Signer<KT::Signature> for Signer<'_, KT> {
+        /// Signs `msg` with the key in the slot.
+        ///
+        /// The signature is verified against this signer's public key before
+        /// it is returned, so a mismatch between that key and the one in the
+        /// slot is an error here rather than an unverifiable signature later.
         fn try_sign(&self, msg: &[u8]) -> SigResult<KT::Signature> {
             let data = KT::prepare(msg)?;
 
@@ -514,6 +542,9 @@ pub mod yubikey_signer {
             )
             .map_err(signature::Error::from_source)?;
             let out = KT::read_signature(&out)?;
+
+            verify_device_signature::<KT>(&self.public_key, msg, &out)?;
+
             Ok(out)
         }
     }
@@ -521,10 +552,62 @@ pub mod yubikey_signer {
 
 #[cfg(test)]
 mod tests {
-    use super::yubikey_signer::KeyType;
-    use sha2::{Digest, Sha256, Sha384};
+    use super::yubikey_signer::{KeyType, verify_device_signature};
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+    use signature::Signer;
 
     const MESSAGE: &[u8] = b"to-be-signed certificate bytes";
+
+    type Ed25519 = ed25519_dalek::SigningKey;
+    type P256 = p256::NistP256;
+
+    fn ed25519_key(seed: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn p256_key(seed: u8) -> p256::ecdsa::SigningKey {
+        p256::ecdsa::SigningKey::from_slice(&[seed; 32]).expect("valid scalar")
+    }
+
+    #[test]
+    fn signature_from_the_matching_key_is_accepted() {
+        let key = ed25519_key(7);
+        let signature = key.sign(MESSAGE);
+        assert!(
+            verify_device_signature::<Ed25519>(&key.verifying_key(), MESSAGE, &signature).is_ok()
+        );
+
+        let key = p256_key(7);
+        let signature: p256::ecdsa::DerSignature = key.sign(MESSAGE);
+        assert!(verify_device_signature::<P256>(key.verifying_key(), MESSAGE, &signature).is_ok());
+    }
+
+    /// The slot holds a different key from the public key the caller gave.
+    #[test]
+    fn signature_from_another_key_is_rejected() {
+        let signature = ed25519_key(7).sign(MESSAGE);
+        let other = ed25519_key(8).verifying_key();
+        assert!(verify_device_signature::<Ed25519>(&other, MESSAGE, &signature).is_err());
+
+        let signature: p256::ecdsa::DerSignature = p256_key(7).sign(MESSAGE);
+        let other = p256_key(8);
+        assert!(
+            verify_device_signature::<P256>(other.verifying_key(), MESSAGE, &signature).is_err()
+        );
+    }
+
+    /// The earlier Ed25519 bug: a signature over SHA-512 of the message
+    /// instead of the message itself.
+    #[test]
+    fn ed25519_signature_over_a_digest_is_rejected() {
+        let key = ed25519_key(7);
+        let over_digest = key.sign(&Sha512::digest(MESSAGE));
+
+        assert!(
+            verify_device_signature::<Ed25519>(&key.verifying_key(), MESSAGE, &over_digest)
+                .is_err()
+        );
+    }
 
     #[test]
     fn ed25519_signs_the_message_itself() {
