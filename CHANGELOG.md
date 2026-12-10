@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add Support for AES Management Keys
 - Dependencies Upgraded 2026-04-06
 - Dependencies Upgraded 2026-12-09: `rsa 0.10.0` (final release) and `ecdsa 0.17.1` (`0.17.0` was yanked); all requirements now name full versions
-- MSRV is now 1.89
+- MSRV is now 1.100
 
 ### Added
 

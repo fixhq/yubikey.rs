@@ -70,7 +70,7 @@ NOTE:
 
 ## Minimum Supported Rust Version
 
-Rust **1.60** or newer.
+Rust **1.100** or newer.
 
 ## Supported YubiKeys
 
@@ -216,7 +216,7 @@ or conditions.
 [docs-link]: https://docs.rs/yubikey/
 [license-image]: https://img.shields.io/badge/license-BSD-blue.svg
 [license-link]: https://github.com/iqlusioninc/yubikey.rs/blob/main/COPYING
-[msrv-image]: https://img.shields.io/badge/rustc-1.89+-blue.svg
+[msrv-image]: https://img.shields.io/badge/rustc-1.100+-blue.svg
 [safety-image]: https://img.shields.io/badge/unsafe-forbidden-success.svg
 [safety-link]: https://github.com/rust-secure-code/safety-dance/
 [build-image]: https://github.com/iqlusioninc/yubikey.rs/actions/workflows/ci.yml/badge.svg

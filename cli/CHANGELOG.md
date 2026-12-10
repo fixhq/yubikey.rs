@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- MSRV is now 1.81.
+- MSRV is now 1.100.
 
 ## 0.7.0 (2022-11-14)
 
