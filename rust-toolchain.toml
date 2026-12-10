@@ -1,7 +1,8 @@
-# Exact compiler used for local development and CI.
+# Exact compiler used for local development and CI. The workflows install it
+# with a bare `rustup toolchain install`, so this file is the only place the
+# compiler version is pinned.
 # Bumped by hand when a new stable Rust is released (no Dependabot or Renovate).
-# Keep in step with `rust-version` under `[workspace.package]` in Cargo.toml and
-# with the toolchain versions in .github/workflows/ci.yml.
+# Keep in step with `rust-version` under `[workspace.package]` in Cargo.toml.
 [toolchain]
 channel = "1.100.1"
 profile = "minimal"

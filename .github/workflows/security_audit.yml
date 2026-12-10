@@ -32,10 +32,10 @@ jobs:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-index-${{ hashFiles('Cargo.lock') }}
 
-      - name: Install stable toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup override set stable
+      - name: Install pinned Rust toolchain
+        # No arguments: installs the exact version and components named in
+        # rust-toolchain.toml, the single place the compiler is pinned.
+        run: rustup toolchain install --no-self-update
 
       - name: Install cargo audit
         run: cargo install cargo-audit
