@@ -44,6 +44,10 @@ pkcs8 = "0.11.0"
 aes = { version = "0.9.4", features = ["zeroize"] }
 bitflags = "2.13.2"
 cipher = { version = "0.5.2", features = ["getrandom", "rand_core"] }
+# Not used directly. ed25519-dalek and x25519-dalek only require 5.0.0, which is
+# affected by RUSTSEC-2026-0620 (wrong scalar multiplication results on the
+# AVX-512 backend); this line makes 5.1.0 the minimum for everyone who depends
+# on this crate.
 curve25519-dalek = "5.1.0"
 der = "0.8.3"
 des = { version = "0.9.0", features = ["zeroize"] }
@@ -55,12 +59,11 @@ log = "0.4.35"
 nom = "8.0.0"
 p256 = "0.14.0"
 p384 = "0.14.0"
-pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
+pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"], optional = true }
 pcsc = "2.9.0"
-rand = "0.10.5"
 rand_core = "0.10.1"
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
-sha1 = { version = "0.11.0", features = ["oid"] }
+sha1 = { version = "0.11.0", optional = true }
 sha2 = { workspace = true, features = ["oid"] }
 signature = "3.0.0"
 subtle = "2.6.1"
@@ -71,10 +74,10 @@ zeroize = { version = "1.9.2", features = ["derive"] }
 
 [dev-dependencies]
 env_logger = "0.11.13"
-once_cell = "1.21.4"
 
 [features]
-untested = []
+# pbkdf2 and sha1 are only needed by the deprecated PIN-derived management key.
+untested = ["dep:pbkdf2", "dep:sha1"]
 
 [lints]
 workspace = true

@@ -6,11 +6,16 @@ use cipher::common::Generate;
 #[cfg(feature = "untested")]
 use cipher::common::getrandom::SysRng;
 use log::trace;
-use once_cell::sync::Lazy;
 use rsa::{PublicKey as RsaPublicKey, pkcs1v15};
 use sha2::{Digest, Sha256};
 use signature::hazmat::PrehashVerifier;
-use std::{env, ops::Range, str::FromStr, sync::Mutex, time::Duration};
+use std::{
+    env,
+    ops::Range,
+    str::FromStr,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
 use x509_cert::{der::Encode, name::Name, serial_number::SerialNumber, time::Validity};
 use yubikey::{
     Error, MgmKey, PinPolicy, Serial, TouchPolicy, YubiKey,
@@ -64,7 +69,7 @@ fn extract_tbs_and_signature(data: &[u8]) -> (Range<usize>, &[u8]) {
     (tbs_range, &data[sig_content_start..sig_range.end])
 }
 
-static YUBIKEY: Lazy<Mutex<YubiKey>> = Lazy::new(|| {
+static YUBIKEY: LazyLock<Mutex<YubiKey>> = LazyLock::new(|| {
     // Only show logs if `RUST_LOG` is set
     if env::var("RUST_LOG").is_ok() {
         env_logger::builder().format_timestamp(None).init();

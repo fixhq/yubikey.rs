@@ -1,12 +1,11 @@
 //! Status messages
 
 use log::debug;
-use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
     str,
-    sync::Mutex,
+    sync::{LazyLock, Mutex},
 };
 use termcolor::{Color, ColorChoice, ColorSpec, StandardStream, StandardStreamLock, WriteColor};
 use x509_cert::der::Encode;
@@ -59,13 +58,15 @@ macro_rules! status_err {
 }
 
 /// Color configuration
-static COLOR_CHOICE: Lazy<Mutex<Option<ColorChoice>>> = Lazy::new(|| Mutex::new(None));
+static COLOR_CHOICE: LazyLock<Mutex<Option<ColorChoice>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Standard output
-pub static STDOUT: Lazy<StandardStream> = Lazy::new(|| StandardStream::stdout(get_color_choice()));
+pub static STDOUT: LazyLock<StandardStream> =
+    LazyLock::new(|| StandardStream::stdout(get_color_choice()));
 
 /// Standard error
-pub static STDERR: Lazy<StandardStream> = Lazy::new(|| StandardStream::stderr(get_color_choice()));
+pub static STDERR: LazyLock<StandardStream> =
+    LazyLock::new(|| StandardStream::stderr(get_color_choice()));
 
 /// Obtain the color configuration.
 ///

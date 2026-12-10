@@ -43,7 +43,7 @@ use cipher::{
     typenum::Unsigned,
 };
 use log::error;
-use rand::TryCryptoRng;
+use rand_core::TryCryptoRng;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[cfg(feature = "untested")]
