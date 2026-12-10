@@ -1,6 +1,5 @@
 //! Status messages
 
-use log::debug;
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
@@ -174,10 +173,17 @@ pub fn print_cert_info(
     slot: SlotId,
     stream: &mut StandardStreamLock<'_>,
 ) -> io::Result<()> {
+    let slot_id: u8 = slot.into();
+
     let cert = match Certificate::read(yubikey, slot) {
         Ok(c) => c,
+        // Nothing stored in this slot.
+        Err(yubikey::Error::NotFound) => return Ok(()),
+        // The slot could not be read or holds something unusable: show that,
+        // so it is not mistaken for an empty slot.
         Err(e) => {
-            debug!("error reading certificate in slot {:?}: {}", slot, e);
+            print_cert_attr(stream, "Slot", format!("{:x}", slot_id))?;
+            print_cert_attr(stream, "Error", e)?;
             return Ok(());
         }
     };
@@ -187,7 +193,6 @@ pub fn print_cert_info(
         cert.to_der()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
     );
-    let slot_id: u8 = slot.into();
     print_cert_attr(stream, "Slot", format!("{:x}", slot_id))?;
     print_cert_attr(
         stream,

@@ -53,7 +53,7 @@ use crate::{
     yubikey::YubiKey,
 };
 use elliptic_curve::{PublicKey, sec1::Sec1Point as EcPublicKey};
-use log::{debug, error};
+use log::error;
 use p256::NistP256;
 use p384::NistP384;
 use rsa::{BoxedUint, PublicKey as RsaPublicKey, pkcs8::EncodePublicKey};
@@ -580,24 +580,27 @@ pub struct Key {
 }
 
 impl Key {
-    /// List Personal Identity Verification (PIV) keys stored in a YubiKey
+    /// List Personal Identity Verification (PIV) keys stored in a YubiKey.
+    ///
+    /// A key is listed for every slot in [`SLOTS`] that holds a certificate.
+    ///
+    /// If any slot cannot be read, or holds something that is not a usable
+    /// certificate, the error is returned instead of a list with that slot
+    /// left out: a list that silently omits a key is worse than no list. Use
+    /// [`Certificate::read`] to look at slots one by one in that case.
     pub fn list(yubikey: &mut YubiKey) -> Result<Vec<Self>> {
         let mut keys = vec![];
         let txn = yubikey.begin_transaction()?;
 
-        for slot in SLOTS.iter().cloned() {
-            let buf = match certificate::read_certificate(&txn, slot) {
-                Ok(b) => b,
-                Err(e) => {
-                    debug!("error reading certificate in slot {:?}: {}", slot, e);
-                    continue;
-                }
+        for slot in SLOTS {
+            let Some(buf) = certificate::read_certificate(&txn, slot)? else {
+                continue;
             };
 
-            if !buf.is_empty() {
-                let cert = Certificate::from_bytes(buf)?;
-                keys.push(Key { slot, cert });
-            }
+            let cert = Certificate::from_bytes(buf).inspect_err(|e| {
+                error!("could not parse the certificate in slot {}: {}", slot, e)
+            })?;
+            keys.push(Key { slot, cert });
         }
 
         Ok(keys)

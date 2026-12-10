@@ -1194,7 +1194,6 @@ dependencies = [
  "base16ct",
  "clap",
  "env_logger",
- "log",
  "sha2",
  "termcolor",
  "x509-cert",

@@ -118,6 +118,11 @@ impl<T: MetadataType> Metadata<T> {
         })
     }
 
+    /// Does this metadata hold no items?
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
     /// Write metadata
     pub(crate) fn write(&self, txn: &Transaction<'_>) -> Result<()> {
         if self.inner.len() > CB_OBJ_MAX - CB_OBJ_TAG_MAX {

@@ -48,7 +48,6 @@ use x509_cert::{
     spki::{SubjectPublicKeyInfoOwned, SubjectPublicKeyInfoRef},
     time::Validity,
 };
-use zeroize::Zeroizing;
 
 const TAG_CERT: u8 = 0x70;
 const TAG_CERT_COMPRESS: u8 = 0x71;
@@ -132,14 +131,14 @@ impl Certificate {
         Ok(cert)
     }
 
-    /// Read a certificate from the given slot in the YubiKey
+    /// Read a certificate from the given slot in the YubiKey.
+    ///
+    /// Returns [`Error::NotFound`] if the slot holds no certificate. Any other
+    /// error means the slot could not be read or its contents could not be
+    /// understood; it does not mean the slot is empty.
     pub fn read(yubikey: &mut YubiKey, slot: SlotId) -> Result<Self> {
         let txn = yubikey.begin_transaction()?;
-        let buf = read_certificate(&txn, slot)?;
-
-        if buf.is_empty() {
-            return Err(Error::InvalidObject);
-        }
+        let buf = read_certificate(&txn, slot)?.ok_or(Error::NotFound)?;
 
         Self::from_bytes(buf)
     }
@@ -225,38 +224,47 @@ impl BuilderProfile for SelfSigned {
     }
 }
 
-/// Read certificate
-pub(crate) fn read_certificate(txn: &Transaction<'_>, slot: SlotId) -> Result<Buffer> {
+/// Read the certificate stored for `slot`.
+///
+/// `Ok(None)` means the slot holds no certificate. A failure to read the slot
+/// or to make sense of what it holds is an error, never `None`: reporting it
+/// as "nothing there" would hide a certificate that exists.
+pub(crate) fn read_certificate(txn: &Transaction<'_>, slot: SlotId) -> Result<Option<Buffer>> {
     let object_id = slot.object_id()?;
 
-    let buf = match txn.fetch_object(object_id) {
-        Ok(b) => b,
-        Err(_) => {
-            // TODO(tarcieri): is this really ok?
-            return Ok(Zeroizing::new(vec![]));
-        }
+    match txn.fetch_object(object_id) {
+        Ok(object) => parse_certificate_object(object)
+            .inspect_err(|e| error!("could not read the certificate in slot {}: {}", slot, e)),
+        Err(Error::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Extracts the certificate from the contents of a certificate data object.
+///
+/// `Ok(None)` means the object holds no certificate: it is empty, or its
+/// certificate field is.
+fn parse_certificate_object(object: Buffer) -> Result<Option<Buffer>> {
+    // An object that was deleted comes back as a zero-length value.
+    let Some(&first) = object.first() else {
+        return Ok(None);
     };
 
-    // `fetch_object` can return an empty buffer (e.g. a zero-length `0x53` TLV);
-    // use `first()` so an empty object does not panic on indexing.
-    if buf.first() == Some(&TAG_CERT) {
-        // Say why a compressed certificate cannot be read, instead of letting
-        // it fail later as an unparsable certificate.
-        if compression_marker(&buf) == CertInfo::Gzip {
-            error!(
-                "certificate in slot {} is gzip-compressed, which is not supported",
-                slot
-            );
-            return Err(Error::NotSupported);
-        }
-
-        Tlv::parse_single(buf, TAG_CERT).or_else(|_| {
-            // TODO(tarcieri): is this really ok?
-            Ok(Zeroizing::new(vec![]))
-        })
-    } else {
-        Ok(buf)
+    // Not wrapped in the usual fields: pass it on as it is and let the
+    // certificate parser decide.
+    if first != TAG_CERT {
+        return Ok(Some(object));
     }
+
+    // Say why a compressed certificate cannot be read, instead of letting it
+    // fail later as an unparsable certificate.
+    if compression_marker(&object) == CertInfo::Gzip {
+        return Err(Error::NotSupported);
+    }
+
+    let certificate = Tlv::parse_single(object, TAG_CERT)?;
+
+    Ok((!certificate.is_empty()).then_some(certificate))
 }
 
 /// Reads the compression marker that follows the certificate in a certificate
@@ -607,10 +615,47 @@ pub mod yubikey_signer {
 #[cfg(test)]
 mod tests {
     use super::{
-        CertInfo, certificate_object, compression_marker,
+        CertInfo, certificate_object, compression_marker, parse_certificate_object,
         yubikey_signer::{KeyType, verify_device_signature},
     };
-    use crate::{Error, consts::CB_OBJ_MAX};
+    use crate::{Buffer, Error, consts::CB_OBJ_MAX};
+
+    /// Parses `object` and unwraps the certificate bytes for comparison.
+    fn parse(object: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        parse_certificate_object(Buffer::new(object.to_vec()))
+            .map(|certificate| certificate.map(|bytes| bytes.to_vec()))
+    }
+
+    #[test]
+    fn certificate_is_extracted_from_its_object() {
+        let object = certificate_object(&DER, CertInfo::Uncompressed).expect("object");
+        assert_eq!(parse(&object), Ok(Some(DER.to_vec())));
+    }
+
+    #[test]
+    fn empty_object_or_empty_certificate_means_no_certificate() {
+        assert_eq!(parse(&[]), Ok(None));
+        assert_eq!(parse(&[0x70, 0x00, 0x71, 0x01, 0x00, 0xfe, 0x00]), Ok(None));
+    }
+
+    /// A slot whose contents cannot be understood is an error, not an empty
+    /// slot.
+    #[test]
+    fn damaged_or_compressed_certificate_is_an_error() {
+        // Declares 16 bytes of certificate, provides 2.
+        assert_eq!(parse(&[0x70, 0x10, 0xaa, 0xbb]), Err(Error::SizeError));
+
+        let gzip = [0x70, 0x03, 0x1f, 0x8b, 0x08, 0x71, 0x01, 0x01, 0xfe, 0x00];
+        assert_eq!(parse(&gzip), Err(Error::NotSupported));
+    }
+
+    #[test]
+    fn unwrapped_object_is_passed_through() {
+        assert_eq!(
+            parse(&[0x30, 0x03, 0x02, 0x01, 0x01]),
+            Ok(Some(vec![0x30, 0x03, 0x02, 0x01, 0x01]))
+        );
+    }
     use sha2::{Digest, Sha256, Sha384, Sha512};
     use signature::Signer;
 

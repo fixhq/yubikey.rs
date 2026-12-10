@@ -31,7 +31,7 @@
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use crate::{
-    Result,
+    Error, Result,
     consts::{
         TAG_ADMIN_FLAGS_1, TAG_ADMIN_SALT, TAG_ADMIN_TIMESTAMP, TAG_PROTECTED_FLAGS_1,
         TAG_PROTECTED_MGM,
@@ -49,7 +49,8 @@ const PROTECTED_FLAGS_1_PUK_NOBLOCK: u8 = 0x01;
 /// YubiKey configuration.
 #[derive(Copy, Clone, Debug)]
 pub struct Config {
-    /// Protected data available
+    /// PIN-protected data exists and could be read. This is `false` when the
+    /// PIN has not been verified, because the data cannot be read then.
     pub protected_data_available: bool,
 
     /// PUK blocked
@@ -79,50 +80,71 @@ impl Default for Config {
 
 impl Config {
     /// Get YubiKey config.
+    ///
+    /// Data that does not exist yields the defaults. Data that exists but
+    /// cannot be read or parsed is an error: reporting defaults then would
+    /// misstate how the device is set up.
     pub(crate) fn get(yubikey: &mut YubiKey) -> Result<Config> {
-        let mut config = Self::default();
         let txn = yubikey.begin_transaction()?;
 
-        if let Ok(admin_data) = AdminData::read(&txn) {
-            if let Ok(item) = admin_data.get_item(TAG_ADMIN_FLAGS_1) {
-                if item.is_empty() {
-                    error!("empty response for admin flags metadata item! ignoring");
-                } else {
-                    if item[0] & ADMIN_FLAGS_1_PUK_BLOCKED != 0 {
-                        config.puk_blocked = true;
-                    }
+        let admin_data = AdminData::read_or_empty(&txn)?;
 
-                    if item[0] & ADMIN_FLAGS_1_PROTECTED_MGM != 0 {
-                        config.mgm_type = MgmType::Protected;
-                    }
+        let protected_data = match ProtectedData::read_or_empty(&txn) {
+            Ok(protected_data) => Some(protected_data),
+            // PIN-protected data cannot be read until the PIN is verified.
+            // That is an expected state, reported as "not available".
+            Err(Error::AuthenticationError) => None,
+            Err(e) => return Err(e),
+        };
+
+        Ok(Self::from_metadata(&admin_data, protected_data.as_ref()))
+    }
+
+    /// Derive the configuration from the device's metadata.
+    ///
+    /// `protected_data` is `None` when the PIN-protected data could not be
+    /// read because the PIN is not verified.
+    fn from_metadata(admin_data: &AdminData, protected_data: Option<&ProtectedData>) -> Config {
+        let mut config = Self::default();
+
+        if let Ok(item) = admin_data.get_item(TAG_ADMIN_FLAGS_1) {
+            if item.is_empty() {
+                error!("empty response for admin flags metadata item! ignoring");
+            } else {
+                if item[0] & ADMIN_FLAGS_1_PUK_BLOCKED != 0 {
+                    config.puk_blocked = true;
                 }
-            }
 
-            if admin_data.get_item(TAG_ADMIN_SALT).is_ok() {
-                if config.mgm_type != MgmType::Manual {
-                    error!("conflicting types of MGM key administration configured");
-                } else {
-                    config.mgm_type = MgmType::Derived;
-                }
-            }
-
-            if let Ok(item) = admin_data.get_item(TAG_ADMIN_TIMESTAMP) {
-                if item.len() != CB_ADMIN_TIMESTAMP {
-                    error!("pin timestamp in admin metadata is an invalid size");
-                } else {
-                    // TODO(tarcieri): double-check endianness is correct
-                    let pin_last_changed = u32::from_le_bytes([item[0], item[1], item[2], item[3]]);
-
-                    if pin_last_changed != 0 {
-                        config.pin_last_changed =
-                            Some(UNIX_EPOCH + Duration::from_secs(pin_last_changed as u64));
-                    }
+                if item[0] & ADMIN_FLAGS_1_PROTECTED_MGM != 0 {
+                    config.mgm_type = MgmType::Protected;
                 }
             }
         }
 
-        if let Ok(protected_data) = ProtectedData::read(&txn) {
-            config.protected_data_available = true;
+        if admin_data.get_item(TAG_ADMIN_SALT).is_ok() {
+            if config.mgm_type != MgmType::Manual {
+                error!("conflicting types of MGM key administration configured");
+            } else {
+                config.mgm_type = MgmType::Derived;
+            }
+        }
+
+        if let Ok(item) = admin_data.get_item(TAG_ADMIN_TIMESTAMP) {
+            if item.len() != CB_ADMIN_TIMESTAMP {
+                error!("pin timestamp in admin metadata is an invalid size");
+            } else {
+                // TODO(tarcieri): double-check endianness is correct
+                let pin_last_changed = u32::from_le_bytes([item[0], item[1], item[2], item[3]]);
+
+                if pin_last_changed != 0 {
+                    config.pin_last_changed =
+                        Some(UNIX_EPOCH + Duration::from_secs(pin_last_changed as u64));
+                }
+            }
+        }
+
+        if let Some(protected_data) = protected_data {
+            config.protected_data_available = !protected_data.is_empty();
 
             if let Ok(item) = protected_data.get_item(TAG_PROTECTED_FLAGS_1) {
                 if item.is_empty() {
@@ -142,6 +164,88 @@ impl Config {
             }
         }
 
-        Ok(config)
+        config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+    use crate::{
+        consts::{TAG_ADMIN_FLAGS_1, TAG_ADMIN_SALT, TAG_ADMIN_TIMESTAMP, TAG_PROTECTED_MGM},
+        metadata::{AdminData, ProtectedData},
+        mgm::MgmType,
+    };
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn no_metadata_gives_defaults() {
+        let config = Config::from_metadata(&AdminData::default(), Some(&ProtectedData::default()));
+
+        assert!(!config.protected_data_available);
+        assert!(!config.puk_blocked);
+        assert!(!config.puk_noblock_on_upgrade);
+        assert_eq!(config.pin_last_changed, None);
+        assert_eq!(config.mgm_type, MgmType::Manual);
+    }
+
+    #[test]
+    fn admin_flags_and_timestamp_are_reported() {
+        let mut admin_data = AdminData::default();
+        admin_data
+            .set_item(TAG_ADMIN_FLAGS_1, &[0x01])
+            .expect("set flags");
+        admin_data
+            .set_item(TAG_ADMIN_TIMESTAMP, &1_700_000_000u32.to_le_bytes())
+            .expect("set timestamp");
+
+        let config = Config::from_metadata(&admin_data, None);
+
+        assert!(config.puk_blocked);
+        assert_eq!(
+            config.pin_last_changed,
+            Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        );
+        assert_eq!(config.mgm_type, MgmType::Manual);
+    }
+
+    #[test]
+    fn protected_management_key_is_detected_from_the_protected_data() {
+        let mut protected_data = ProtectedData::default();
+        protected_data
+            .set_item(TAG_PROTECTED_MGM, &[0x42; 24])
+            .expect("set key");
+
+        let config = Config::from_metadata(&AdminData::default(), Some(&protected_data));
+
+        assert!(config.protected_data_available);
+        assert_eq!(config.mgm_type, MgmType::Protected);
+    }
+
+    /// Without the PIN the protected data is unreadable; the admin flag still
+    /// says a protected key is in use.
+    #[test]
+    fn unreadable_protected_data_is_reported_as_unavailable() {
+        let mut admin_data = AdminData::default();
+        admin_data
+            .set_item(TAG_ADMIN_FLAGS_1, &[0x02])
+            .expect("set flags");
+
+        let config = Config::from_metadata(&admin_data, None);
+
+        assert!(!config.protected_data_available);
+        assert_eq!(config.mgm_type, MgmType::Protected);
+    }
+
+    #[test]
+    fn derived_management_key_is_recognized() {
+        let mut admin_data = AdminData::default();
+        admin_data
+            .set_item(TAG_ADMIN_SALT, &[0x07; 16])
+            .expect("set salt");
+
+        let config = Config::from_metadata(&admin_data, None);
+
+        assert_eq!(config.mgm_type, MgmType::Derived);
     }
 }
