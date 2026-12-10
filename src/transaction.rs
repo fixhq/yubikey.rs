@@ -304,7 +304,7 @@ impl<'tx> Transaction<'tx> {
                 piv::SlotMetadata::try_from(buf)
             }
             StatusWords::ReferenceDataNotFoundError => Err(Error::NotFound),
-            // Requires firmware 5.2.3
+            // Requires firmware 5.3.0
             StatusWords::NotSupportedError => Err(Error::NotSupported),
             _ => Err(Error::GenericError),
         }

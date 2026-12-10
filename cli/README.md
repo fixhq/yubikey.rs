@@ -22,10 +22,13 @@ Rust **1.100** or newer.
 
 ## Supported YubiKeys
 
-- [YubiKey 4] series
-- [YubiKey 5] series
+Support is defined by firmware version; see the
+[firmware support matrix](../README.md#supported-yubikeys) in the library's
+README. In short:
 
-NOTE: Nano and USB-C variants of the above are also supported. NEO series is NOT supported.
+- Firmware 5.7 and 5.8 ([YubiKey 5] series): supported.
+- Older 5.x firmware and 4.x ([YubiKey 4] series): experimental.
+- NEO series: not supported.
 
 ## Security Warning
 

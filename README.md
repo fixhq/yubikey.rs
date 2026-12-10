@@ -55,18 +55,21 @@ on which devices support PIV and the available functionality.
 
 ### Supported Algorithms
 
-- **Authentication**: `3DES`
+- **Management key authentication**: `3DES`, `AES-128`, `AES-192`, `AES-256`
 - **Encryption**:
   - RSA: `RSA1024`, `RSA2048`, `RSA3072`, `RSA4096`
   - ECC: `ECCP256`, `ECCP384` (NIST curves: P-256, P-384)
 - **Signatures**:
   - RSASSA-PKCS#1v1.5: `RSA1024`, `RSA2048`, `RSA3072`, `RSA4096`
   - ECDSA: `ECCP256`, `ECCP384` (NIST curves: P-256, P-384)
+  - Ed25519 (experimental)
 
 NOTE:
 
 - RSASSA-PSS signatures and RSA-OAEP encryption may be supportable (TBD)
-- `RSA3072` and `RSA4096` require a YubiKey with firmware 5.7 or newer.
+- `RSA3072`, `RSA4096`, Ed25519 and X25519 require a YubiKey with firmware 5.7 or newer.
+- AES management keys require a YubiKey with firmware 5.4.2 or newer.
+- See [Supported YubiKeys](#supported-yubikeys) for what each firmware version provides.
 
 ## Minimum Supported Rust Version
 
@@ -74,10 +77,39 @@ Rust **1.100** or newer.
 
 ## Supported YubiKeys
 
-- [YubiKey 4] series
-- [YubiKey 5] series
+YubiKey firmware cannot be upgraded, so support is defined by firmware version
+rather than by model. Firmware 5.x is the [YubiKey 5] series and 4.x is the
+[YubiKey 4] series; Nano and USB-C variants follow their firmware version. The
+version is shown by `yubikey status` and returned by `YubiKey::version`.
 
-NOTE: Nano and USB-C variants of the above are also supported. NEO series is NOT supported.
+| Firmware | First shipped | Status | What to expect |
+| -------- | ------------- | ------ | -------------- |
+| 5.8 | July 2026 | Supported | Current firmware. |
+| 5.7 | May 2024 | Supported | Adds `RSA3072`, `RSA4096`, Ed25519 and X25519. The default management key is AES-192. |
+| 5.4 to 5.6 | May 2021 | Experimental | `RSA1024`, `RSA2048`, `ECCP256` and `ECCP384` only. The default management key is 3DES; AES management keys are available from 5.4.2. |
+| 5.2 to 5.3 | August 2019 | Experimental | As 5.4 to 5.6, but 3DES management keys only. Slot metadata starts at 5.3.0; before that the management key is assumed to be 3DES. |
+| 5.0 to 5.1 | September 2018 | Experimental | As 5.2: no slot metadata, 3DES management keys only. |
+| 4.x | November 2015 | Experimental | As 5.0 to 5.1. Below 4.3.5 (shipped from June 2017), on-device RSA key generation is refused by default because of the ROCA vulnerability (CVE-2017-15361). |
+| Anything else, including NEO (3.x) | | Not supported | Opening the device fails. |
+
+"First shipped" is when the earliest firmware in the row became available,
+taken from Yubico's announcements.
+
+- **Supported**: the firmware this project targets. The hardware tests are
+  written for it and bugs found on it are fixed.
+- **Experimental**: the code paths exist and are expected to work, but this
+  project does not test them and may remove them.
+- **Not supported**: the library refuses the device.
+
+### Experimental features
+
+On any firmware, the following have not yet been confirmed on a physical
+YubiKey and should be treated as experimental:
+
+- Ed25519 signing, including self-signed Ed25519 certificates.
+- Selecting the PIV application again after another program sharing the
+  YubiKey has selected a different one.
+- Everything behind the `untested` cargo feature (see Status below).
 
 ## Supported Operating Systems
 
