@@ -1,6 +1,6 @@
 //! Enums representing key policies.
 
-use crate::{Error, Result, serialization::Tlv};
+use crate::{Error, Result, serialization::TlvWriter};
 
 /// Specifies how often the PIN needs to be entered for access to the credential in a
 /// given slot.
@@ -52,10 +52,12 @@ impl TryFrom<u8> for PinPolicy {
 impl PinPolicy {
     /// Writes the `PinPolicy` in the format the YubiKey expects during key generation or
     /// importation.
-    pub(crate) fn write(self, buf: &mut [u8]) -> Result<usize> {
+    ///
+    /// The default policy is expressed by leaving the field out.
+    pub(crate) fn write(self, writer: &mut TlvWriter<'_>) -> Result<()> {
         match self {
-            PinPolicy::Default => Ok(0),
-            _ => Tlv::write(buf, 0xaa, &[self.into()]),
+            PinPolicy::Default => Ok(()),
+            _ => writer.write(0xaa, &[self.into()]),
         }
     }
 }
@@ -97,10 +99,12 @@ impl From<TouchPolicy> for u8 {
 impl TouchPolicy {
     /// Writes the `TouchPolicy` in the format the YubiKey expects during key generation
     /// or importation.
-    pub(crate) fn write(self, buf: &mut [u8]) -> Result<usize> {
+    ///
+    /// The default policy is expressed by leaving the field out.
+    pub(crate) fn write(self, writer: &mut TlvWriter<'_>) -> Result<()> {
         match self {
-            TouchPolicy::Default => Ok(0),
-            _ => Tlv::write(buf, 0xab, &[self.into()]),
+            TouchPolicy::Default => Ok(()),
+            _ => writer.write(0xab, &[self.into()]),
         }
     }
 }

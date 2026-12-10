@@ -42,6 +42,13 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+// Device data is parsed and requests are built here, so indexing and unchecked
+// arithmetic are not allowed. (The unit tests are exempt.)
+#![cfg_attr(
+    not(test),
+    deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)
+)]
+
 use crate::{
     Buffer, ObjectId,
     apdu::{Ins, StatusWords},
@@ -538,8 +545,8 @@ impl From<AlgorithmId> for u8 {
 
 impl AlgorithmId {
     /// Writes the `AlgorithmId` in the format the YubiKey expects during key generation.
-    pub(crate) fn write(self, buf: &mut [u8]) -> Result<usize> {
-        Tlv::write(buf, 0x80, &[self.into()])
+    pub(crate) fn write(self, writer: &mut TlvWriter<'_>) -> Result<()> {
+        writer.write(0x80, &[self.into()])
     }
 
     #[cfg(feature = "untested")]
@@ -675,15 +682,18 @@ pub fn generate(
 
     let templ = [0, Ins::GenerateAsymmetric.code(), 0, slot.into()];
 
-    let mut inner = [0u8; 9];
-    let mut inner_len = algorithm.write(&mut inner)?;
-    inner_len += pin_policy.write(&mut inner[inner_len..])?;
-    inner_len += touch_policy.write(&mut inner[inner_len..])?;
+    // ac { algorithm, PIN policy, touch policy }: three bytes each at most.
+    let mut fields = [0u8; 9];
+    let mut fields = TlvWriter::new(&mut fields);
+    algorithm.write(&mut fields)?;
+    pin_policy.write(&mut fields)?;
+    touch_policy.write(&mut fields)?;
 
-    let mut in_data = [0u8; 11];
-    let offset = Tlv::write(&mut in_data, 0xac, &inner[..inner_len])?;
+    let mut request = [0u8; 11];
+    let mut request = TlvWriter::new(&mut request);
+    request.write(0xac, fields.written())?;
 
-    let response = txn.transfer_data(&templ, &in_data[..offset], 1024)?;
+    let response = txn.transfer_data(&templ, request.written(), 1024)?;
 
     if !response.is_success() {
         let err_msg = "failed to generate new key";
@@ -723,7 +733,7 @@ pub fn generate(
 #[cfg(feature = "untested")]
 fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
     let zeros = bytes.iter().take_while(|&&b| b == 0).count();
-    &bytes[zeros..]
+    bytes.get(zeros..).unwrap_or_default()
 }
 
 /// Serializes key components for the import command: one TLV per component,
@@ -745,35 +755,47 @@ pub(crate) fn key_import_data(
     let param_tag = algorithm.get_param_tag();
 
     // Every component with its header, plus up to three bytes per policy.
-    let capacity = params.len() * (1 + get_length_size(elem_len) + elem_len) + 6;
+    let capacity = tlv_size(elem_len)
+        .and_then(|component| component.checked_mul(params.len()))
+        .and_then(|components| components.checked_add(6))
+        .ok_or(Error::SizeError)?;
     let mut key_data = Buffer::new(vec![0u8; capacity]);
-    let mut offset = 0;
 
-    for (i, param) in params.iter().enumerate() {
-        let param = strip_leading_zeros(param);
+    let written = {
+        let mut writer = TlvWriter::new(&mut key_data);
 
-        if param.len() > elem_len {
-            return Err(Error::SizeError);
+        for (i, param) in params.iter().enumerate() {
+            let param = strip_leading_zeros(param);
+
+            // Also refuses a component longer than the algorithm allows.
+            let padding = elem_len.checked_sub(param.len()).ok_or(Error::SizeError)?;
+
+            let tag = u8::try_from(i)
+                .ok()
+                .and_then(|i| param_tag.checked_add(i))
+                .ok_or(Error::SizeError)?;
+
+            writer.write_as(tag, elem_len, |buf| {
+                let (zeros, value) = buf.split_at_mut_checked(padding).ok_or(Error::SizeError)?;
+
+                if value.len() != param.len() {
+                    return Err(Error::SizeError);
+                }
+
+                zeros.fill(0);
+                value.copy_from_slice(param);
+                Ok(())
+            })?;
         }
 
-        let tag = u8::try_from(i)
-            .ok()
-            .and_then(|i| param_tag.checked_add(i))
-            .ok_or(Error::SizeError)?;
+        pin_policy.write(&mut writer)?;
+        touch_policy.write(&mut writer)?;
 
-        offset += Tlv::write_as(&mut key_data[offset..], tag, elem_len, |buf| {
-            let padding = elem_len - param.len();
-            buf[..padding].fill(0);
-            buf[padding..].copy_from_slice(param);
-            Ok(())
-        })?;
-    }
-
-    offset += pin_policy.write(&mut key_data[offset..])?;
-    offset += touch_policy.write(&mut key_data[offset..])?;
+        writer.len()
+    };
 
     // Only unwritten zero bytes are cut off here.
-    key_data.truncate(offset);
+    key_data.truncate(written);
     Ok(key_data)
 }
 

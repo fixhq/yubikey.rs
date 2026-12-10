@@ -112,6 +112,57 @@ impl<'a> Tlv<'a> {
     }
 }
 
+/// Writes one TLV after another into a fixed buffer, keeping track of how much
+/// has been written.
+///
+/// This replaces the pattern of carrying an offset by hand and slicing the
+/// buffer at it for each field.
+pub(crate) struct TlvWriter<'a> {
+    buffer: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> TlvWriter<'a> {
+    /// Start writing at the beginning of `buffer`.
+    pub(crate) fn new(buffer: &'a mut [u8]) -> Self {
+        Self { buffer, len: 0 }
+    }
+
+    /// Append a TLV. [`Error::SizeError`] if the buffer has no room for it.
+    pub(crate) fn write(&mut self, tag: u8, value: &[u8]) -> Result<()> {
+        let unused = self.buffer.get_mut(self.len..).ok_or(Error::SizeError)?;
+        let written = Tlv::write(unused, tag, value)?;
+        self.advance(written)
+    }
+
+    /// Append a TLV whose `length`-byte value is filled in by `value`.
+    #[cfg(any(test, feature = "untested"))]
+    pub(crate) fn write_as<Gen>(&mut self, tag: u8, length: usize, value: Gen) -> Result<()>
+    where
+        Gen: FnOnce(&mut [u8]) -> Result<()>,
+    {
+        let unused = self.buffer.get_mut(self.len..).ok_or(Error::SizeError)?;
+        let written = Tlv::write_as(unused, tag, length, value)?;
+        self.advance(written)
+    }
+
+    fn advance(&mut self, written: usize) -> Result<()> {
+        self.len = self.len.checked_add(written).ok_or(Error::SizeError)?;
+        Ok(())
+    }
+
+    /// Number of bytes written so far.
+    #[cfg(any(test, feature = "untested"))]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Everything written so far.
+    pub(crate) fn written(&self) -> &[u8] {
+        self.buffer.get(..self.len).unwrap_or_default()
+    }
+}
+
 /// Writes the tag and length of a TLV to the start of `buffer` and returns
 /// the `length` bytes that follow them, for the value to be written into,
 /// together with the size of the whole TLV.
@@ -322,6 +373,30 @@ mod tests {
         assert_eq!(set_length(&mut [], 1), Err(Error::SizeError));
         assert_eq!(set_length(&mut [0u8; 1], 0x80), Err(Error::SizeError));
         assert_eq!(set_length(&mut [0u8; 2], 0x100), Err(Error::SizeError));
+    }
+
+    #[test]
+    fn writer_appends_fields_and_refuses_overflow() {
+        use super::TlvWriter;
+
+        let mut buffer = [0u8; 8];
+        let mut writer = TlvWriter::new(&mut buffer);
+        assert_eq!(writer.len(), 0);
+        assert!(writer.written().is_empty());
+
+        writer.write(0x80, &[0x11]).expect("fits");
+        writer
+            .write_as(0xaa, 2, |value| {
+                value.copy_from_slice(&[1, 2]);
+                Ok(())
+            })
+            .expect("fits");
+        assert_eq!(writer.written(), [0x80, 0x01, 0x11, 0xaa, 0x02, 0x01, 0x02]);
+        assert_eq!(writer.len(), 7);
+
+        // One byte is left; a field needs at least two. Nothing changes.
+        assert_eq!(writer.write(0xab, &[]), Err(Error::SizeError));
+        assert_eq!(writer.len(), 7);
     }
 
     #[test]

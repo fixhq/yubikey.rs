@@ -30,6 +30,13 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+// Device data is parsed and requests are built here, so indexing and unchecked
+// arithmetic are not allowed. (The unit tests are exempt.)
+#![cfg_attr(
+    not(test),
+    deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)
+)]
+
 use crate::{
     Error, Result, YubiKey,
     consts::{TAG_ADMIN_FLAGS_1, TAG_ADMIN_SALT, TAG_PROTECTED_MGM},
@@ -55,7 +62,7 @@ use {
             TAG_DEVICE_FLAGS, TAG_FORM_FACTOR, TAG_NFC_ENABLED, TAG_NFC_SUPPORTED, TAG_REBOOT,
             TAG_SERIAL, TAG_UNLOCK, TAG_USB_ENABLED, TAG_USB_SUPPORTED, TAG_VERSION,
         },
-        serialization::Tlv,
+        serialization::{Tlv, TlvWriter},
     },
     zeroize::Zeroizing,
 };
@@ -641,68 +648,54 @@ impl DeviceConfig {
         // written below; keep it in a zeroizing buffer so the plaintext isn't
         // stranded on the stack, and return the serialized copy as a `Buffer`.
         let mut data = Zeroizing::new([0u8; CB_BUF_MAX]);
-        let mut len = data.len();
-        let mut data_remaining = &mut data[1..];
+
+        // One length byte, then the fields.
+        let (len_byte, fields) = data.split_first_mut().ok_or(Error::SizeError)?;
+        let mut writer = TlvWriter::new(fields);
 
         if reboot {
-            let offset = Tlv::write(data_remaining, TAG_REBOOT, &[])?;
-            data_remaining = &mut data_remaining[offset..];
+            writer.write(TAG_REBOOT, &[])?;
         }
 
         if let Some(lock) = current_lock {
-            let offset = Tlv::write(data_remaining, TAG_UNLOCK, &lock.0[..])?;
-            data_remaining = &mut data_remaining[offset..];
+            writer.write(TAG_UNLOCK, &lock.0)?;
         }
 
-        {
-            let offset = Tlv::write(
-                data_remaining,
-                TAG_USB_ENABLED,
-                &self.usb_enabled_apps.bits().to_be_bytes()[..],
-            )?;
-            data_remaining = &mut data_remaining[offset..];
-        }
+        writer.write(TAG_USB_ENABLED, &self.usb_enabled_apps.bits().to_be_bytes())?;
+
         if let Some(nfc_enabled_apps) = self.nfc_enabled_apps {
-            let offset = Tlv::write(
-                data_remaining,
-                TAG_NFC_ENABLED,
-                &nfc_enabled_apps.bits().to_be_bytes()[..],
-            )?;
-            data_remaining = &mut data_remaining[offset..];
+            writer.write(TAG_NFC_ENABLED, &nfc_enabled_apps.bits().to_be_bytes())?;
         }
+
         if let Some(auto_eject_timeout) = self.auto_eject_timeout {
-            let offset = Tlv::write(
-                data_remaining,
-                TAG_AUTO_EJECT_TIMEOUT,
-                &auto_eject_timeout.to_be_bytes()[..],
-            )?;
-            data_remaining = &mut data_remaining[offset..];
+            writer.write(TAG_AUTO_EJECT_TIMEOUT, &auto_eject_timeout.to_be_bytes())?;
         }
+
         if let Some(challenge_response_timeout) = self.challenge_response_timeout {
-            let offset = Tlv::write(
-                data_remaining,
+            writer.write(
                 TAG_CHALRESP_TIMEOUT,
-                &challenge_response_timeout.to_be_bytes()[..],
+                &challenge_response_timeout.to_be_bytes(),
             )?;
-            data_remaining = &mut data_remaining[offset..];
         }
+
         if let Some(device_flags) = self.device_flags {
-            let offset = Tlv::write(
-                data_remaining,
-                TAG_DEVICE_FLAGS,
-                &device_flags.bits().to_be_bytes()[..],
-            )?;
-            data_remaining = &mut data_remaining[offset..];
+            writer.write(TAG_DEVICE_FLAGS, &device_flags.bits().to_be_bytes())?;
         }
 
         if let Some(lock) = new_lock {
-            let offset = Tlv::write(data_remaining, TAG_CONFIG_LOCK, &lock.0[..])?;
-            data_remaining = &mut data_remaining[offset..];
+            writer.write(TAG_CONFIG_LOCK, &lock.0)?;
         }
 
-        len -= data_remaining.len();
-        data[0] = (len - 1) as u8;
-        Ok(Zeroizing::new(data[..len].to_vec()))
+        // The length has to fit its one byte; it is not cut down to fit.
+        let fields_len = writer.len();
+        *len_byte = u8::try_from(fields_len).map_err(|_| Error::SizeError)?;
+
+        let message = fields_len
+            .checked_add(1)
+            .and_then(|len| data.get(..len))
+            .ok_or(Error::SizeError)?;
+
+        Ok(Zeroizing::new(message.to_vec()))
     }
 
     /// Is the NFC interface active
@@ -908,6 +901,54 @@ mod tests {
         0x05, 0x03, 0x05, 0x07, 0x02, // version 5.7.2
         0x0a, 0x01, 0x01, // configuration is locked
     ];
+
+    #[cfg(feature = "untested")]
+    #[test]
+    fn device_config_is_serialized_with_a_length_prefix() {
+        use super::{Capability, DeviceConfig, DeviceFlags, Lock};
+
+        let config = DeviceConfig {
+            usb_enabled_apps: Capability::from_bits_retain(0x023f),
+            nfc_enabled_apps: None,
+            auto_eject_timeout: None,
+            challenge_response_timeout: None,
+            device_flags: None,
+        };
+
+        // Reboot flag, then the USB applications.
+        assert_eq!(
+            config.as_tlv(true, None, None).map(|data| data.to_vec()),
+            Ok(vec![0x06, 0x0c, 0x00, 0x03, 0x02, 0x02, 0x3f])
+        );
+
+        // Every optional field, with the current lock first and the new
+        // lock last.
+        let full = DeviceConfig {
+            nfc_enabled_apps: Some(Capability::PIV),
+            auto_eject_timeout: Some(0x0102),
+            challenge_response_timeout: Some(0x0f),
+            device_flags: Some(DeviceFlags::Eject),
+            ..config
+        };
+        let data = full
+            .as_tlv(false, Some(Lock([0xaa; 16])), Some(Lock([0xbb; 16])))
+            .expect("fits");
+
+        let mut expected = vec![0x0b, 0x10];
+        expected.extend_from_slice(&[0xaa; 16]);
+        expected.extend_from_slice(&[
+            0x03, 0x02, 0x02, 0x3f, // USB enabled
+            0x0e, 0x02, 0x00, 0x10, // NFC enabled
+            0x06, 0x02, 0x01, 0x02, // auto-eject timeout
+            0x07, 0x01, 0x0f, // challenge-response timeout
+            0x08, 0x01, 0x80, // device flags
+            0x0a, 0x10,
+        ]);
+        expected.extend_from_slice(&[0xbb; 16]);
+
+        assert_eq!(usize::from(data[0]), expected.len());
+        assert_eq!(&data[1..], &expected[..]);
+    }
 
     #[cfg(feature = "untested")]
     #[test]

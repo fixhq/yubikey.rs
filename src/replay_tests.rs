@@ -177,6 +177,30 @@ fn generate_fills_an_empty_slot() {
     card.assert_finished();
 }
 
+/// Policies other than the default are sent as their own fields after the
+/// algorithm; the default ones are left out (see the tests above).
+#[test]
+fn generate_sends_the_requested_policies() {
+    // ac { 80 01 14 (P-384), aa 01 02 (PIN once), ab 01 03 (touch cached) }
+    let generate = "00 47 00 9c 0b ac 09 80 01 14 aa 01 02 ab 01 03";
+
+    // The card refuses, which is enough to see what was asked.
+    let card = piv_card().expect(generate, "6982");
+    let mut yubikey = YubiKey::replaying(&card);
+
+    let result = piv::generate(
+        &mut yubikey,
+        SlotId::Signature,
+        AlgorithmId::EccP384,
+        PinPolicy::Once,
+        TouchPolicy::Cached,
+        ExistingKey::Replace,
+    );
+
+    assert_eq!(result.err(), Some(Error::AuthenticationError));
+    card.assert_finished();
+}
+
 /// If the slot cannot be inspected, no key is generated.
 #[test]
 fn generate_fails_closed_when_the_slot_cannot_be_inspected() {
