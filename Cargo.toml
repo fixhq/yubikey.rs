@@ -26,7 +26,7 @@ resolver = "3"
 edition = "2024"
 rust-version = "1.100"
 license = "BSD-2-Clause"
-repository = "https://github.com/iqlusioninc/yubikey.rs"
+repository = "https://github.com/fixhq/yubikey.rs"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

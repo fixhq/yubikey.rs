@@ -5,12 +5,14 @@
 //!
 //! Supported algorithms:
 //!
-//! - **Encryption**:
-//!   - RSA: `RSA2048`, `RSA3072`, `RSA4096`
-//!   - ECC: `ECCP256`, `ECCP384` (NIST curves: P-256, P-384)
 //! - **Signatures**:
 //!   - RSASSA-PKCS#1v1.5: `RSA2048`, `RSA3072`, `RSA4096`
 //!   - ECDSA: `ECCP256`, `ECCP384` (NIST curves: P-256, P-384)
+//!   - Ed25519 (experimental)
+//! - **Decryption and key agreement** (behind the `untested` feature):
+//!   - RSA: `RSA2048`, `RSA3072`, `RSA4096` (the raw operation, padding
+//!     left on)
+//!   - Diffie-Hellman: `ECCP256`, `ECCP384`, X25519 (the raw shared secret)
 
 // Adapted from yubico-piv-tool:
 // <https://github.com/Yubico/yubico-piv-tool/>

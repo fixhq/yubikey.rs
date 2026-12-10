@@ -56,13 +56,16 @@ on which devices support PIV and the available functionality.
 ### Supported Algorithms
 
 - **Management key authentication**: `AES-128`, `AES-192`, `AES-256`
-- **Encryption**:
-  - RSA: `RSA2048`, `RSA3072`, `RSA4096`
-  - ECC: `ECCP256`, `ECCP384` (NIST curves: P-256, P-384)
 - **Signatures**:
   - RSASSA-PKCS#1v1.5: `RSA2048`, `RSA3072`, `RSA4096`
   - ECDSA: `ECCP256`, `ECCP384` (NIST curves: P-256, P-384)
   - Ed25519 (experimental)
+- **Decryption and key agreement** (behind the `untested` feature):
+  - RSA: `RSA2048`, `RSA3072`, `RSA4096`. Only the raw RSA operation: the
+    result still carries its padding, which the caller has to remove.
+  - Diffie-Hellman: `ECCP256`, `ECCP384`, X25519. The result is the raw
+    shared secret, to be put through a key derivation function.
+- **Key generation**: all of the above key types.
 
 NOTE:
 
@@ -111,7 +114,18 @@ treated as experimental:
 - Ed25519 signing, including self-signed Ed25519 certificates.
 - Selecting the PIV application again after another program sharing the
   YubiKey has selected a different one.
+- Refusing to replace a key that is already in a slot
+  (`piv::ExistingKey::Keep`), which depends on how the device reports an
+  empty slot.
+- The strict parsing of slot metadata and of the device's replies during
+  management key authentication. A reply of a shape this library does not
+  expect is an error, so a difference in a real device would show up as a
+  failure, not as wrong behavior.
 - Everything behind the `untested` cargo feature (see Status below).
+
+All of these are covered by tests against a scripted card, which check the
+library's side of each exchange. Running the hardware tests (see Testing) on
+firmware 5.7 or newer is what confirms the device's side.
 
 ## Supported Operating Systems
 
@@ -139,9 +153,25 @@ We would appreciate any help testing this functionality and removing the
 
 ## Testing
 
-Most of the library is covered by tests that need no hardware and run with a
-plain `cargo test`. They include exchanges replayed against a scripted card
-and randomized input for every parser.
+Most of the library is covered by tests that need no hardware. They include
+exchanges replayed against a scripted card and randomized input for every
+parser.
+
+```shell
+make test
+```
+
+That runs `cargo test --workspace --all-features`.
+
+The linters are run with:
+
+```shell
+make check
+```
+
+That runs what CI runs: the formatting check, clippy for both feature sets,
+the documentation build, the license and source policy, and the advisory
+audit. The last two need `cargo-deny` and `cargo-audit` installed.
 
 The tests that talk to a real YubiKey are marked `#[ignore]`, so that the
 default run passes in CI. To run them you need one supported YubiKey
@@ -153,10 +183,11 @@ slot 1 (`82`), replacing what is there, and they change the management key
 and set it back to the default. Use a key you can afford to reset.
 
 ```shell
-cargo test --all-features -- --ignored
+make test-yubikey
 ```
 
-Leave out `--all-features` to skip the tests for functionality behind the
+That runs `cargo test --all-features -- --ignored`. Leave out
+`--all-features` to skip the tests for functionality behind the
 `untested` feature. If more than one YubiKey is attached, set
 `YUBIKEY_SERIAL` to the serial number of the one to use.
 
@@ -260,14 +291,14 @@ or conditions.
 [docs-image]: https://docs.rs/yubikey/badge.svg
 [docs-link]: https://docs.rs/yubikey/
 [license-image]: https://img.shields.io/badge/license-BSD-blue.svg
-[license-link]: https://github.com/iqlusioninc/yubikey.rs/blob/main/COPYING
+[license-link]: https://github.com/fixhq/yubikey.rs/blob/main/COPYING
 [msrv-image]: https://img.shields.io/badge/rustc-1.100+-blue.svg
 [safety-image]: https://img.shields.io/badge/unsafe-forbidden-success.svg
 [safety-link]: https://github.com/rust-secure-code/safety-dance/
-[build-image]: https://github.com/iqlusioninc/yubikey.rs/actions/workflows/ci.yml/badge.svg
-[build-link]: https://github.com/iqlusioninc/yubikey.rs/actions
-[deps-image]: https://deps.rs/repo/github/iqlusioninc/yubikey.rs/status.svg
-[deps-link]: https://deps.rs/repo/github/iqlusioninc/yubikey.rs
+[build-image]: https://github.com/fixhq/yubikey.rs/actions/workflows/ci.yml/badge.svg
+[build-link]: https://github.com/fixhq/yubikey.rs/actions
+[deps-image]: https://deps.rs/repo/github/fixhq/yubikey.rs/status.svg
+[deps-link]: https://deps.rs/repo/github/fixhq/yubikey.rs
 [//]: # "general links"
 [YubiKey]: https://www.yubico.com/products/yubikey-hardware/
 [Yubico]: https://www.yubico.com/
@@ -282,7 +313,7 @@ or conditions.
 [piv-tool-guide]: https://docs.yubico.com/software/yubikey/tools/pivtool/Introduction.html
 [Corrode]: https://github.com/jameysharp/corrode
 [cc-web]: https://contributor-covenant.org/
-[cc-md]: https://github.com/iqlusioninc/yubikey.rs/blob/main/CODE_OF_CONDUCT.md
+[cc-md]: https://github.com/fixhq/yubikey.rs/blob/main/CODE_OF_CONDUCT.md
 [BSDL]: https://opensource.org/licenses/BSD-2-Clause
 [`untested` functionality tracking issue]: https://github.com/iqlusioninc/yubikey.rs/issues/280
 [//]: # "github issues"

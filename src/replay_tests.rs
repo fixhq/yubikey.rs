@@ -1237,6 +1237,195 @@ fn attestation_returns_the_certificate_or_an_error() {
     }
 }
 
+// --- Management applet, key import, reset and the container map (`untested`) ---
+
+#[cfg(feature = "untested")]
+const SELECT_MANAGEMENT: &str = "00 a4 04 00 08 a0 00 00 05 27 47 11 17";
+
+/// The manager selects the management applet for every operation, reads the
+/// configuration and writes it back changed, all in one go, and hands the
+/// key back with PIV selected.
+#[cfg(feature = "untested")]
+#[test]
+fn manager_enables_piv_and_returns_to_piv() {
+    use crate::mgm::Manager;
+
+    let card = Replay::new()
+        // Opening the manager.
+        .expect(SELECT_MANAGEMENT, OK)
+        // enable_piv: select again, read, write.
+        .expect(SELECT_MANAGEMENT, OK)
+        // USB supported 023f, USB enabled 022f (everything but PIV), version.
+        .expect(
+            "00 1d 00 00 00",
+            "0d 01 02 02 3f 03 02 02 2f 05 03 05 07 02 9000",
+        )
+        // Reboot flag, then USB enabled with the PIV bit (10) added.
+        .expect("00 1c 00 00 07 06 0c 00 03 02 02 3f", OK)
+        // Handing the key back.
+        .expect(SELECT_PIV, OK);
+
+    let mut manager = Manager::new(YubiKey::replaying(&card)).expect("manager");
+    assert_eq!(manager.enable_piv(), Ok(()));
+    assert!(manager.into_inner().is_ok());
+    card.assert_finished();
+}
+
+#[cfg(feature = "untested")]
+#[test]
+fn manager_reports_a_missing_management_applet_and_a_refused_write() {
+    use crate::mgm::Manager;
+
+    let card = Replay::new().expect(SELECT_MANAGEMENT, "6a82");
+    assert!(matches!(
+        Manager::new(YubiKey::replaying(&card)).err(),
+        Some(Error::AppletNotFound { .. })
+    ));
+    card.assert_finished();
+
+    // The configuration is locked: the write is refused.
+    let card = Replay::new()
+        .expect(SELECT_MANAGEMENT, OK)
+        .expect(SELECT_MANAGEMENT, OK)
+        .expect("00 1d 00 00 00", "04 03 02 02 2f 9000")
+        .expect("00 1c 00 00 07 06 0c 00 03 02 02 3f", "6982");
+
+    let mut manager = Manager::new(YubiKey::replaying(&card)).expect("manager");
+    assert_eq!(manager.enable_piv(), Err(Error::GenericError));
+    card.assert_finished();
+}
+
+/// `GET METADATA` says the slot is empty, so the key is imported: P-256
+/// (11) into slot 9c, the scalar as component 06.
+#[cfg(feature = "untested")]
+#[test]
+fn key_import_checks_the_slot_then_sends_the_key() {
+    let scalar = [0x5au8; 32];
+    let import = format!("00 fe 11 9c 22 06 20 {}", to_hex(&scalar));
+
+    let card = piv_card()
+        .expect(SLOT_9C_METADATA, "6a88")
+        .expect(&import, OK);
+    let mut yubikey = YubiKey::replaying(&card);
+
+    assert_eq!(
+        piv::import_ecc_key(
+            &mut yubikey,
+            SlotId::Signature,
+            AlgorithmId::EccP256,
+            &scalar,
+            TouchPolicy::Default,
+            PinPolicy::Default,
+            ExistingKey::Keep,
+        ),
+        Ok(())
+    );
+    card.assert_finished();
+
+    // An occupied slot is left alone: nothing follows the metadata read.
+    let card = piv_card().expect(SLOT_9C_METADATA, "01 01 11 02 02 02 01 03 01 02 9000");
+    let mut yubikey = YubiKey::replaying(&card);
+
+    assert_eq!(
+        piv::import_ecc_key(
+            &mut yubikey,
+            SlotId::Signature,
+            AlgorithmId::EccP256,
+            &scalar,
+            TouchPolicy::Default,
+            PinPolicy::Default,
+            ExistingKey::Keep,
+        ),
+        Err(Error::SlotOccupied {
+            slot: SlotId::Signature
+        })
+    );
+    card.assert_finished();
+
+    // Not authenticated with the management key.
+    let card = piv_card().expect(&import, "6982");
+    let mut yubikey = YubiKey::replaying(&card);
+
+    assert_eq!(
+        piv::import_ecc_key(
+            &mut yubikey,
+            SlotId::Signature,
+            AlgorithmId::EccP256,
+            &scalar,
+            TouchPolicy::Default,
+            PinPolicy::Default,
+            ExistingKey::Replace,
+        ),
+        Err(Error::AuthenticationError)
+    );
+    card.assert_finished();
+}
+
+#[cfg(feature = "untested")]
+#[test]
+fn device_reset_sends_the_reset_command() {
+    let card = piv_card().expect("00 fb 00 00 00", OK);
+    let mut yubikey = YubiKey::replaying(&card);
+    assert_eq!(yubikey.reset_device(), Ok(()));
+    card.assert_finished();
+
+    // Refused unless both the PIN and the PUK are blocked.
+    let card = piv_card().expect("00 fb 00 00 00", "6985");
+    let mut yubikey = YubiKey::replaying(&card);
+    assert_eq!(yubikey.reset_device(), Err(Error::GenericError));
+    card.assert_finished();
+}
+
+/// A container record with a distinct value in every position and a valid
+/// slot (9c) where the slot goes.
+#[cfg(feature = "untested")]
+fn container_record() -> [u8; 107] {
+    let mut record: [u8; 107] = core::array::from_fn(|i| i as u8);
+    record[80] = 0x9c;
+    record
+}
+
+#[cfg(feature = "untested")]
+#[test]
+fn container_map_is_read_and_written() {
+    use crate::MsContainer;
+
+    let get_map = "00 cb 3f ff 05 5c 03 5f ff 10";
+    let record = container_record();
+    // 53 { 81 { one 107-byte record } }
+    let stored = format!("53 6d 81 6b {}", to_hex(&record));
+
+    // Nothing stored.
+    let card = piv_card().expect(get_map, "6a82");
+    let mut yubikey = YubiKey::replaying(&card);
+    assert_eq!(
+        MsContainer::read_mscmap(&mut yubikey).map(|map| map.len()),
+        Ok(0)
+    );
+    card.assert_finished();
+
+    // One record stored.
+    let card = piv_card().expect(get_map, &format!("{stored} 9000"));
+    let mut yubikey = YubiKey::replaying(&card);
+    let map = MsContainer::read_mscmap(&mut yubikey).expect("map");
+    assert_eq!(map.len(), 1);
+    assert_eq!(map[0].slot, SlotId::Signature);
+    assert_eq!(map[0].to_bytes(), record);
+    card.assert_finished();
+
+    // Writing it back sends the same object.
+    let card = piv_card().expect(&format!("00 db 3f ff 74 5c 03 5f ff 10 {stored}"), OK);
+    let mut yubikey = YubiKey::replaying(&card);
+    assert_eq!(MsContainer::write_mscmap(&mut yubikey, &map), Ok(()));
+    card.assert_finished();
+
+    // Writing an empty map clears the object.
+    let card = piv_card().expect("00 db 3f ff 07 5c 03 5f ff 10 53 00", OK);
+    let mut yubikey = YubiKey::replaying(&card);
+    assert_eq!(MsContainer::write_mscmap(&mut yubikey, &[]), Ok(()));
+    card.assert_finished();
+}
+
 // --- The scripted card itself ---
 //
 // The tests above are only worth something if a deviation from the script
