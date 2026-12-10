@@ -78,9 +78,31 @@ impl<T: MetadataType> Default for Metadata<T> {
 }
 
 impl<T: MetadataType> Metadata<T> {
-    /// Read metadata
+    /// Read metadata.
+    ///
+    /// Fails if the object is missing, empty or malformed.
     pub(crate) fn read(txn: &Transaction<'_>) -> Result<Self> {
-        let data = txn.fetch_object(T::obj_id())?;
+        Self::from_object(txn.fetch_object(T::obj_id())?)
+    }
+
+    /// Read metadata that is about to be modified and written back.
+    ///
+    /// A missing or empty object is a normal state (nothing has been stored
+    /// yet) and yields empty metadata. Every other failure (not authenticated,
+    /// transport error, malformed object) is returned: starting from a blank
+    /// blob in those cases and writing it back would erase whatever the
+    /// object holds.
+    pub(crate) fn read_or_empty(txn: &Transaction<'_>) -> Result<Self> {
+        match txn.fetch_object(T::obj_id()) {
+            Ok(data) if data.is_empty() => Ok(Self::default()),
+            Ok(data) => Self::from_object(data),
+            Err(Error::NotFound) => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Parse the contents of the metadata data object.
+    fn from_object(data: Buffer) -> Result<Self> {
         let parsed = Tlv::parse_single(data, T::tag())?;
 
         // Copy into a buffer pre-sized to the maximum object size so a later
@@ -272,5 +294,71 @@ mod private {
         fn obj_id() -> u32 {
             OBJ_ADMIN_DATA
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AdminData, ProtectedData, TAG_ADMIN, TAG_PROTECTED};
+    use crate::{Buffer, Error};
+
+    const TAG_FLAGS: u8 = 0x81;
+    const TAG_MGM: u8 = 0x89;
+
+    /// Wraps `items` in the outer TLV a metadata data object is stored in.
+    fn object(tag: u8, items: &[u8]) -> Buffer {
+        let mut bytes = vec![tag, items.len() as u8];
+        bytes.extend_from_slice(items);
+        Buffer::new(bytes)
+    }
+
+    #[test]
+    fn from_object_parses_items() {
+        let data = ProtectedData::from_object(object(
+            TAG_PROTECTED,
+            &[TAG_FLAGS, 0x01, 0x00, TAG_MGM, 0x03, 0xaa, 0xbb, 0xcc],
+        ))
+        .expect("well-formed object");
+
+        assert_eq!(data.get_item(TAG_FLAGS), Ok(&[0x00][..]));
+        assert_eq!(data.get_item(TAG_MGM), Ok(&[0xaa, 0xbb, 0xcc][..]));
+    }
+
+    #[test]
+    fn from_object_rejects_wrong_outer_tag() {
+        let result = AdminData::from_object(object(TAG_PROTECTED, &[TAG_FLAGS, 0x01, 0x00]));
+        assert_eq!(result.err(), Some(Error::GenericError));
+
+        let result = ProtectedData::from_object(object(TAG_ADMIN, &[TAG_FLAGS, 0x01, 0x00]));
+        assert_eq!(result.err(), Some(Error::GenericError));
+    }
+
+    #[test]
+    fn from_object_rejects_truncated_object() {
+        // Outer TLV declares 8 bytes but only 3 follow.
+        let truncated = Buffer::new(vec![TAG_PROTECTED, 0x08, TAG_FLAGS, 0x01, 0x00]);
+        assert_eq!(
+            ProtectedData::from_object(truncated).err(),
+            Some(Error::SizeError)
+        );
+    }
+
+    #[test]
+    fn default_has_no_items() {
+        let data = ProtectedData::default();
+        assert_eq!(data.get_item(TAG_MGM), Err(Error::GenericError));
+    }
+
+    /// Adding the management key to existing protected data must keep the
+    /// items that were already there.
+    #[test]
+    fn set_item_keeps_existing_items() {
+        let mut data = ProtectedData::from_object(object(TAG_PROTECTED, &[TAG_FLAGS, 0x01, 0x01]))
+            .expect("well-formed object");
+
+        data.set_item(TAG_MGM, &[1, 2, 3]).expect("append item");
+
+        assert_eq!(data.get_item(TAG_FLAGS), Ok(&[0x01][..]));
+        assert_eq!(data.get_item(TAG_MGM), Ok(&[1, 2, 3][..]));
     }
 }

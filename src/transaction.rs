@@ -516,11 +516,12 @@ impl<'tx> Transaction<'tx> {
         let response = self.transfer_data(&templ, &indata[..inlen], CB_BUF_MAX)?;
 
         if !response.is_success() {
-            if response.status_words() == StatusWords::NotFoundError {
-                return Err(Error::NotFound);
-            } else {
-                return Err(Error::GenericError);
-            }
+            return Err(match response.status_words() {
+                StatusWords::NotFoundError => Error::NotFound,
+                // e.g. reading PIN-protected data before the PIN is verified
+                StatusWords::SecurityStatusError => Error::AuthenticationError,
+                _ => Error::GenericError,
+            });
         }
 
         let (remaining, tlv) = Tlv::parse(response.data())?;

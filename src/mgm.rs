@@ -424,13 +424,34 @@ impl MgmKey {
     /// Configures the given YubiKey to use this as a PIN-protected management key.
     ///
     /// This enables key management operations to be performed with access to the PIN.
+    ///
+    /// The PIN must already be verified (see [`YubiKey::verify_pin`]) and the current
+    /// management key authenticated (see [`YubiKey::authenticate`]). The existing
+    /// PIN-protected data is read first so the new key can be added to it. If that
+    /// read fails for any reason other than the data not existing yet, the error is
+    /// returned and the device's management key is left unchanged.
     pub fn set_protected(&self, yubikey: &mut YubiKey) -> Result<()> {
         let txn = yubikey.begin_transaction()?;
+
+        // Build the new protected data before touching the device key. A read
+        // failure here (PIN not verified, transport error, malformed object)
+        // must not be mistaken for "no data": writing a fresh blob would erase
+        // everything else stored in the PIN-protected object, and by then the
+        // device key would already have been replaced.
+        let mut protected_data = ProtectedData::read_or_empty(&txn).inspect_err(|e| {
+            error!(
+                "could not read protected data, mgm key left unchanged (err: {:?})",
+                e
+            )
+        })?;
+        protected_data
+            .set_item(TAG_PROTECTED_MGM, self.as_ref())
+            .inspect_err(|e| error!("could not set protected mgm item, err = {:?}", e))?;
 
         txn.set_mgm_key(self, false)
             // log a warning, since the device mgm key is corrupt or we're in
             // a state where we can't set the mgm key
-            .inspect_err(|e| error!("could not set new derived mgm key, err = {}", e))?;
+            .inspect_err(|e| error!("could not set new protected mgm key, err = {}", e))?;
 
         // The device management key has now been changed. If persisting it to
         // PIN-protected metadata fails below, surface the error rather than
@@ -438,54 +459,47 @@ impl MgmKey {
         // recoverable via the PIN, permanently locking the device out of
         // management (recovery would require a full PIV reset). The caller still
         // holds `self` and can retry or fall back to `set_manual`.
-
-        // Fetch the current protected data, or start a blank metadata blob.
-        let mut protected_data = ProtectedData::read(&txn).unwrap_or_default();
-
-        // Set the new mgm key in protected data, then persist it.
-        protected_data
-            .set_item(TAG_PROTECTED_MGM, self.as_ref())
-            .inspect_err(|e| error!("could not set protected mgm item, err = {:?}", e))?;
         protected_data
             .write(&txn)
             .inspect_err(|e| error!("could not write protected data, err = {:?}", e))?;
 
-        // set the protected mgm flag in admin data
+        // Set the protected mgm flag in admin data. This is best effort: the
+        // key is already stored, and `Config` detects a protected key from the
+        // protected data itself. Admin data that cannot be read is left alone
+        // rather than replaced.
+        match AdminData::read_or_empty(&txn) {
+            Ok(mut admin_data) => {
+                let mut flags_1 = [0u8; 1];
 
-        let mut flags_1 = [0u8; 1];
-
-        let mut admin_data = if let Ok(mut admin_data) = AdminData::read(&txn) {
-            if let Ok(item) = admin_data.get_item(TAG_ADMIN_FLAGS_1) {
-                if item.len() == flags_1.len() {
-                    flags_1.copy_from_slice(item);
-                } else {
-                    error!(
-                        "admin data flags are an incorrect size: {} (expected {})",
-                        item.len(),
-                        flags_1.len()
-                    );
+                if let Ok(item) = admin_data.get_item(TAG_ADMIN_FLAGS_1) {
+                    if item.len() == flags_1.len() {
+                        flags_1.copy_from_slice(item);
+                    } else {
+                        error!(
+                            "admin data flags are an incorrect size: {} (expected {})",
+                            item.len(),
+                            flags_1.len()
+                        );
+                    }
                 }
-            } else {
-                // flags are not set
-                error!("admin data exists, but flags are not present");
+
+                // remove any existing salt
+                if let Err(e) = admin_data.set_item(TAG_ADMIN_SALT, &[]) {
+                    error!("could not unset derived mgm salt (err = {})", e)
+                }
+
+                flags_1[0] |= ADMIN_FLAGS_1_PROTECTED_MGM;
+
+                if let Err(e) = admin_data.set_item(TAG_ADMIN_FLAGS_1, &flags_1) {
+                    error!("could not set admin flags item, err = {}", e);
+                } else if let Err(e) = admin_data.write(&txn) {
+                    error!("could not write admin data, err = {}", e);
+                }
             }
-
-            // remove any existing salt
-            if let Err(e) = admin_data.set_item(TAG_ADMIN_SALT, &[]) {
-                error!("could not unset derived mgm salt (err = {})", e)
-            }
-
-            admin_data
-        } else {
-            AdminData::default()
-        };
-
-        flags_1[0] |= ADMIN_FLAGS_1_PROTECTED_MGM;
-
-        if let Err(e) = admin_data.set_item(TAG_ADMIN_FLAGS_1, &flags_1) {
-            error!("could not set admin flags item, err = {}", e);
-        } else if let Err(e) = admin_data.write(&txn) {
-            error!("could not write admin data, err = {}", e);
+            Err(e) => error!(
+                "could not read admin data, protected mgm flag not set, err = {}",
+                e
+            ),
         }
 
         Ok(())

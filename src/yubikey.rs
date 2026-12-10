@@ -596,22 +596,32 @@ impl YubiKey {
             }
         }
 
-        // Attempt to set the "PUK blocked" flag in admin data.
-        let mut admin_data = AdminData::read(&txn)
-            .inspect(|data| {
-                if let Ok(item) = data.get_item(TAG_ADMIN_FLAGS_1) {
-                    if item.len() == flags.len() {
-                        flags.copy_from_slice(item)
-                    } else {
-                        error!(
-                            "admin flags exist, but are incorrect size: {} (expected {})",
-                            item.len(),
-                            flags.len()
-                        );
-                    }
-                }
-            })
-            .unwrap_or_default();
+        // Attempt to set the "PUK blocked" flag in admin data. This is best
+        // effort. Admin data that cannot be read is left alone: treating a
+        // read failure as "empty" and writing it back would erase the other
+        // admin items.
+        let mut admin_data = match AdminData::read_or_empty(&txn) {
+            Ok(admin_data) => admin_data,
+            Err(e) => {
+                error!(
+                    "could not read admin metadata, PUK blocked flag not set, err = {}",
+                    e
+                );
+                return Ok(());
+            }
+        };
+
+        if let Ok(item) = admin_data.get_item(TAG_ADMIN_FLAGS_1) {
+            if item.len() == flags.len() {
+                flags.copy_from_slice(item)
+            } else {
+                error!(
+                    "admin flags exist, but are incorrect size: {} (expected {})",
+                    item.len(),
+                    flags.len()
+                );
+            }
+        }
 
         flags[0] |= ADMIN_FLAGS_1_PUK_BLOCKED;
 
