@@ -280,7 +280,7 @@ pub mod yubikey_signer {
         asn1::{Any, OctetString},
         oid::db::rfc5912,
     };
-    use sha2::{Digest, Sha256, Sha384, Sha512};
+    use sha2::{Digest, Sha256, Sha384};
     use signature::Keypair;
     use std::{cell::RefCell, fmt, io::Write, marker::PhantomData};
     use x509_cert::spki::{
@@ -315,6 +315,10 @@ pub mod yubikey_signer {
         fn read_signature(input: &[u8]) -> SigResult<Self::Signature>;
     }
 
+    /// Ed25519 keys (YubiKey firmware 5.7 or newer).
+    ///
+    /// **Experimental:** signing the certificate body directly, as RFC 8410
+    /// requires, has not yet been confirmed against a physical YubiKey.
     impl KeyType for ed25519_dalek::SigningKey {
         const ALGORITHM: AlgorithmId = AlgorithmId::Ed25519;
         type Error = ed25519_dalek::SignatureError;
@@ -322,8 +326,12 @@ pub mod yubikey_signer {
         type VerifyingKey = ed25519_dalek::VerifyingKey;
         type PublicKey = ed25519_dalek::VerifyingKey;
 
+        /// Ed25519 (PureEdDSA, RFC 8032) signs the message itself: the
+        /// device does the hashing. Sending a digest here would produce a
+        /// signature over that digest, which no standard verifier accepts
+        /// for the original message (RFC 8410 for X.509).
         fn prepare(input: &[u8]) -> SigResult<Vec<u8>> {
-            Ok(Sha512::digest(input).to_vec())
+            Ok(input.to_vec())
         }
 
         fn read_signature(input: &[u8]) -> SigResult<Self::Signature> {
@@ -516,5 +524,28 @@ pub mod yubikey_signer {
             let out = KT::read_signature(&out)?;
             Ok(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::yubikey_signer::KeyType;
+    use sha2::{Digest, Sha256, Sha384};
+
+    const MESSAGE: &[u8] = b"to-be-signed certificate bytes";
+
+    #[test]
+    fn ed25519_signs_the_message_itself() {
+        let prepared = <ed25519_dalek::SigningKey as KeyType>::prepare(MESSAGE).expect("prepare");
+        assert_eq!(prepared, MESSAGE);
+    }
+
+    #[test]
+    fn ecdsa_signs_a_digest() {
+        let p256 = <p256::NistP256 as KeyType>::prepare(MESSAGE).expect("prepare");
+        assert_eq!(p256, Sha256::digest(MESSAGE).to_vec());
+
+        let p384 = <p384::NistP384 as KeyType>::prepare(MESSAGE).expect("prepare");
+        assert_eq!(p384, Sha384::digest(MESSAGE).to_vec());
     }
 }

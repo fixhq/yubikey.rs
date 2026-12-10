@@ -350,17 +350,14 @@ fn generate_self_signed_cv_cert() {
         ed25519_dalek::VerifyingKey::try_from(cert.subject_pki()).expect("ed25519 key expected");
 
     // Extract raw TBS bytes and signature from the DER-encoded certificate.
-    // YubiKey PIV pre-hashes TBS with SHA-512 before Ed25519 signing,
-    // so we must extract the original TBS bytes to reproduce that hash.
     let data = cert.cert.to_der().expect("serialize certificate");
     let (tbs_range, sig_bytes) = extract_tbs_and_signature(&data);
     let sig = ed25519_dalek::Signature::from_slice(sig_bytes).unwrap();
 
-    // YubiKey PIV signs SHA-512(TBS) as the Ed25519 message, so verify against the hash.
+    // RFC 8410: the signature is plain Ed25519 over the TBS bytes, with no
+    // pre-hashing, so any standard verifier accepts the certificate.
     use ed25519_dalek::Verifier;
-    use sha2::Sha512;
-    let hash = Sha512::digest(&data[tbs_range]);
-    assert!(pubkey.verify(&hash, &sig).is_ok());
+    assert!(pubkey.verify(&data[tbs_range], &sig).is_ok());
 }
 
 #[test]

@@ -262,17 +262,6 @@ impl<T: MetadataType> Metadata<T> {
     }
 }
 
-/// Get the size of a length tag for the given length
-fn get_length_size(length: usize) -> usize {
-    if length < 0x80 {
-        1
-    } else if length < 0x100 {
-        2
-    } else {
-        3
-    }
-}
-
 mod private {
     use super::*;
     pub trait Sealed {

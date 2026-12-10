@@ -160,6 +160,20 @@ pub(crate) fn set_length(buffer: &mut [u8], length: usize) -> Result<usize> {
     }
 }
 
+/// Number of bytes [`set_length`] uses to encode `length`.
+///
+/// Callers that pre-compute a TLV's size must use this rather than their own
+/// thresholds, so the two can never disagree.
+pub(crate) fn get_length_size(length: usize) -> usize {
+    if length < 0x80 {
+        1
+    } else if length < 0x100 {
+        2
+    } else {
+        3
+    }
+}
+
 /// Parse length tag, returning the size of the length tag itself as the
 /// returned value, and setting the len parameter to the parsed length.
 pub(crate) fn get_length(buffer: &[u8], len: &mut usize) -> usize {

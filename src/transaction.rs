@@ -27,6 +27,100 @@ pub(crate) enum ChangeRefAction {
     UnblockPin,
 }
 
+/// Builds the command data for a signing or decryption `GENERAL AUTHENTICATE`:
+/// a `7c` template holding an empty `82` (asks for the result) followed by the
+/// input under `81` (sign) or `85` (key agreement).
+///
+/// The input length is checked against what the algorithm accepts. Ed25519
+/// signs the message itself rather than a digest, so it accepts any length up
+/// to what fits in the device's command buffer ([`CB_BUF_MAX`] including the
+/// TLV headers, which leaves 3062 bytes of message).
+fn authenticate_request(input: &[u8], algorithm: AlgorithmId, decipher: bool) -> Result<Buffer> {
+    let in_len = input.len();
+
+    match algorithm {
+        AlgorithmId::Rsa1024 => {
+            if in_len != 128 {
+                return Err(Error::SizeError);
+            }
+        }
+        AlgorithmId::Rsa2048 => {
+            if in_len != 256 {
+                return Err(Error::SizeError);
+            }
+        }
+        AlgorithmId::Rsa3072 => {
+            if in_len != 384 {
+                return Err(Error::SizeError);
+            }
+        }
+        AlgorithmId::Rsa4096 => {
+            if in_len != 512 {
+                return Err(Error::SizeError);
+            }
+        }
+        AlgorithmId::EccP256 | AlgorithmId::EccP384 => {
+            let key_len = if let AlgorithmId::EccP256 = algorithm {
+                32
+            } else {
+                48
+            };
+
+            if (!decipher && (in_len > key_len)) || (decipher && (in_len != (key_len * 2) + 1)) {
+                return Err(Error::SizeError);
+            }
+        }
+        AlgorithmId::X25519 => {
+            if !decipher {
+                return Err(Error::NotSupported);
+            }
+            if in_len != 32 {
+                return Err(Error::SizeError);
+            }
+        }
+        AlgorithmId::Ed25519 => {
+            if decipher {
+                return Err(Error::NotSupported);
+            }
+        }
+    }
+
+    let data_tag = match (algorithm, decipher) {
+        (AlgorithmId::EccP256, true)
+        | (AlgorithmId::EccP384, true)
+        | (AlgorithmId::X25519, true) => 0x85,
+        _ => 0x81,
+    };
+
+    // Sizes come from `get_length_size`, the same function `set_length` is
+    // built around, so the pre-computed sizes always match what gets written.
+    let inner_len = 2 + 1 + get_length_size(in_len) + in_len;
+    let total_len = 1 + get_length_size(inner_len) + inner_len;
+
+    if total_len > CB_BUF_MAX {
+        return Err(Error::SizeError);
+    }
+
+    let mut request = Zeroizing::new(vec![0u8; total_len]);
+
+    let written = Tlv::write_as(&mut request, 0x7c, inner_len, |buf| {
+        let offset = Tlv::write(buf, 0x82, &[])?;
+        let data_len = Tlv::write(&mut buf[offset..], data_tag, input)?;
+
+        if offset + data_len != buf.len() {
+            return Err(Error::SizeError);
+        }
+
+        Ok(())
+    })?;
+
+    if written != total_len {
+        return Err(Error::SizeError);
+    }
+
+    Ok(request)
+}
+
 /// Exclusive transaction with the YubiKey's PC/SC card.
 pub(crate) struct Transaction<'tx> {
     inner: pcsc::Transaction<'tx>,
@@ -326,89 +420,11 @@ impl<'tx> Transaction<'tx> {
         key: SlotId,
         decipher: bool,
     ) -> Result<Buffer> {
-        let in_len = sign_in.len();
-        let mut indata = [0u8; 1024];
         let templ = [0, Ins::Authenticate.code(), algorithm.into(), key.into()];
-
-        match algorithm {
-            AlgorithmId::Rsa1024 => {
-                if in_len != 128 {
-                    return Err(Error::SizeError);
-                }
-            }
-            AlgorithmId::Rsa2048 => {
-                if in_len != 256 {
-                    return Err(Error::SizeError);
-                }
-            }
-            AlgorithmId::Rsa3072 => {
-                if in_len != 384 {
-                    return Err(Error::SizeError);
-                }
-            }
-            AlgorithmId::Rsa4096 => {
-                if in_len != 512 {
-                    return Err(Error::SizeError);
-                }
-            }
-            AlgorithmId::EccP256 | AlgorithmId::EccP384 => {
-                let key_len = if let AlgorithmId::EccP256 = algorithm {
-                    32
-                } else {
-                    48
-                };
-
-                if (!decipher && (in_len > key_len)) || (decipher && (in_len != (key_len * 2) + 1))
-                {
-                    return Err(Error::SizeError);
-                }
-            }
-            AlgorithmId::X25519 => {
-                if !decipher {
-                    return Err(Error::NotSupported);
-                }
-                if in_len != 32 {
-                    return Err(Error::SizeError);
-                }
-            }
-            AlgorithmId::Ed25519 => {
-                if decipher {
-                    return Err(Error::NotSupported);
-                }
-            }
-        }
-
-        let bytes = if in_len < 0x80 {
-            1
-        } else if in_len < 0xff {
-            2
-        } else {
-            3
-        };
-
-        let offset = Tlv::write_as(&mut indata, 0x7c, in_len + bytes + 3, |buf| {
-            let tag_len = Tlv::write(buf, 0x82, &[])?;
-            if tag_len != 2 {
-                return Err(Error::SizeError);
-            }
-            let data_len = Tlv::write(
-                &mut buf[2..],
-                match (algorithm, decipher) {
-                    (AlgorithmId::EccP256, true)
-                    | (AlgorithmId::EccP384, true)
-                    | (AlgorithmId::X25519, true) => 0x85,
-                    _ => 0x81,
-                },
-                sign_in,
-            )?;
-            if data_len != 1 + bytes + in_len {
-                return Err(Error::SizeError);
-            }
-            Ok(())
-        })?;
+        let request = authenticate_request(sign_in, algorithm, decipher)?;
 
         let response = self
-            .transfer_data(&templ, &indata[..offset], 1024)
+            .transfer_data(&templ, &request, 1024)
             .inspect_err(|e| error!("sign command failed to communicate: {}", e))?;
 
         if !response.is_success() {
@@ -653,5 +669,109 @@ impl<'tx> Transaction<'tx> {
 
         let data = response.data();
         DeviceInfo::parse(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::authenticate_request;
+    use crate::{Error, consts::CB_BUF_MAX, piv::AlgorithmId};
+
+    /// Largest Ed25519 message that fits the device's command buffer.
+    const ED25519_MAX: usize = CB_BUF_MAX - 10;
+
+    fn request(input: &[u8], algorithm: AlgorithmId, decipher: bool) -> Result<Vec<u8>, Error> {
+        authenticate_request(input, algorithm, decipher).map(|buf| buf.to_vec())
+    }
+
+    #[test]
+    fn short_ed25519_message_layout() {
+        let message = [0xa5; 5];
+        let mut expected = vec![0x7c, 0x09, 0x82, 0x00, 0x81, 0x05];
+        expected.extend_from_slice(&message);
+
+        assert_eq!(request(&message, AlgorithmId::Ed25519, false), Ok(expected));
+    }
+
+    /// 255 bytes is the last length that takes a two-byte length field; the
+    /// request used to be rejected because the size was pre-computed with a
+    /// different threshold than the one used to write it.
+    #[test]
+    fn length_boundaries_are_encoded_consistently() {
+        for (len, data_header, outer_header) in [
+            (127, vec![0x81, 0x7f], vec![0x7c, 0x81, 0x83]),
+            (128, vec![0x81, 0x81, 0x80], vec![0x7c, 0x81, 0x85]),
+            (255, vec![0x81, 0x81, 0xff], vec![0x7c, 0x82, 0x01, 0x04]),
+            (
+                256,
+                vec![0x81, 0x82, 0x01, 0x00],
+                vec![0x7c, 0x82, 0x01, 0x06],
+            ),
+        ] {
+            let message = vec![0x11; len];
+            let mut expected = outer_header;
+            expected.extend_from_slice(&[0x82, 0x00]);
+            expected.extend_from_slice(&data_header);
+            expected.extend_from_slice(&message);
+
+            assert_eq!(
+                request(&message, AlgorithmId::Ed25519, false),
+                Ok(expected),
+                "message length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn ed25519_message_is_limited_by_the_command_buffer() {
+        let largest = request(&vec![0; ED25519_MAX], AlgorithmId::Ed25519, false)
+            .expect("largest message fits");
+        assert_eq!(largest.len(), CB_BUF_MAX);
+
+        assert_eq!(
+            request(&vec![0; ED25519_MAX + 1], AlgorithmId::Ed25519, false),
+            Err(Error::SizeError)
+        );
+    }
+
+    #[test]
+    fn input_length_must_match_the_algorithm() {
+        assert!(request(&[0; 256], AlgorithmId::Rsa2048, false).is_ok());
+        assert_eq!(
+            request(&[0; 255], AlgorithmId::Rsa2048, false),
+            Err(Error::SizeError)
+        );
+
+        assert!(request(&[0; 32], AlgorithmId::EccP256, false).is_ok());
+        assert_eq!(
+            request(&[0; 33], AlgorithmId::EccP256, false),
+            Err(Error::SizeError)
+        );
+        assert_eq!(
+            request(&[0; 49], AlgorithmId::EccP384, false),
+            Err(Error::SizeError)
+        );
+    }
+
+    #[test]
+    fn key_agreement_uses_its_own_tag() {
+        let point = [0x04; 65];
+        let ecdh = request(&point, AlgorithmId::EccP256, true).expect("valid point length");
+        assert_eq!(&ecdh[..6], &[0x7c, 0x45, 0x82, 0x00, 0x85, 0x41]);
+
+        let x25519 = request(&[0x09; 32], AlgorithmId::X25519, true).expect("valid key length");
+        assert_eq!(&x25519[..6], &[0x7c, 0x24, 0x82, 0x00, 0x85, 0x20]);
+    }
+
+    #[test]
+    fn unsupported_operations_are_refused() {
+        assert_eq!(
+            request(&[0; 32], AlgorithmId::X25519, false),
+            Err(Error::NotSupported)
+        );
+        assert_eq!(
+            request(&[0; 32], AlgorithmId::Ed25519, true),
+            Err(Error::NotSupported)
+        );
     }
 }
