@@ -133,8 +133,18 @@ impl<'a> Tlv<'a> {
     }
 }
 
+/// Largest length the two-byte long form (`82 xx xx`) can express.
+const LENGTH_MAX: usize = 0xffff;
+
 /// Set length
+///
+/// Lengths above [`LENGTH_MAX`] are refused with [`Error::SizeError`] rather
+/// than written with their upper bits dropped.
 pub(crate) fn set_length(buffer: &mut [u8], length: usize) -> Result<usize> {
+    if length > LENGTH_MAX {
+        return Err(Error::SizeError);
+    }
+
     if length < 0x80 {
         if buffer.is_empty() {
             Err(Error::SizeError)
@@ -213,24 +223,137 @@ pub(crate) fn has_valid_length(buffer: &[u8], len: usize) -> bool {
         || ((buffer[0] & 0x7f == 2) && (len > 2))
 }
 
-/// Set an object ID header value in the given buffer, returning a mutable
-/// slice immediately after the header.
+/// Writes the object ID header (`5c <len> <id>`) for a `GET DATA` or
+/// `PUT DATA` command to the start of `buffer` and returns its length.
 ///
-/// Panics if the buffer is too small to contain the header.
-pub(crate) fn set_object(object_id: ObjectId, mut buffer: &mut [u8]) -> &mut [u8] {
-    buffer[0] = 0x5c;
+/// Only the two forms PIV uses are accepted: the one-byte discovery object
+/// and three-byte object IDs. Any other ID is refused with
+/// [`Error::InvalidObject`]; writing a header without an ID for it would send
+/// the device a request that names no object. A buffer too small for the
+/// header is [`Error::SizeError`].
+pub(crate) fn set_object(object_id: ObjectId, buffer: &mut [u8]) -> Result<usize> {
+    let id = object_id.to_be_bytes();
 
-    if object_id == OBJ_DISCOVERY {
-        buffer[1] = 1;
-        buffer[2] = OBJ_DISCOVERY as u8;
-        buffer = &mut buffer[3..];
-    } else if object_id > 0xffff && object_id <= 0x00ff_ffff {
-        buffer[1] = 3;
-        buffer[2] = ((object_id >> 16) & 0xff) as u8;
-        buffer[3] = ((object_id >> 8) & 0xff) as u8;
-        buffer[4] = (object_id & 0xff) as u8;
-        buffer = &mut buffer[5..];
-    }
+    let header: &[u8] = if object_id == OBJ_DISCOVERY {
+        &[0x5c, 1, id[3]]
+    } else if (0x01_0000..=0xff_ffff).contains(&object_id) {
+        &[0x5c, 3, id[1], id[2], id[3]]
+    } else {
+        return Err(Error::InvalidObject);
+    };
 
     buffer
+        .get_mut(..header.len())
+        .ok_or(Error::SizeError)?
+        .copy_from_slice(header);
+
+    Ok(header.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OBJ_DISCOVERY, Tlv, get_length, get_length_size, set_length, set_object};
+    use crate::{Buffer, Error};
+
+    #[test]
+    fn object_header_for_a_three_byte_id() {
+        let mut buffer = [0u8; 8];
+        assert_eq!(set_object(0x005f_c102, &mut buffer), Ok(5));
+        assert_eq!(&buffer[..5], &[0x5c, 0x03, 0x5f, 0xc1, 0x02]);
+    }
+
+    #[test]
+    fn object_header_for_the_discovery_object() {
+        let mut buffer = [0u8; 8];
+        assert_eq!(set_object(OBJ_DISCOVERY, &mut buffer), Ok(3));
+        assert_eq!(&buffer[..3], &[0x5c, 0x01, 0x7e]);
+    }
+
+    /// IDs that are neither form used to produce a header with no ID in it.
+    #[test]
+    fn other_object_ids_are_refused() {
+        for object_id in [0, 0x7d, 0x7f, 0xff, 0xffff, 0x0100_0000, u32::MAX] {
+            let mut buffer = [0u8; 8];
+            assert_eq!(
+                set_object(object_id, &mut buffer),
+                Err(Error::InvalidObject),
+                "{object_id:#x}"
+            );
+            assert_eq!(buffer, [0u8; 8], "nothing is written for {object_id:#x}");
+        }
+    }
+
+    #[test]
+    fn object_header_needs_room() {
+        assert_eq!(
+            set_object(0x005f_c102, &mut [0u8; 4]),
+            Err(Error::SizeError)
+        );
+        assert_eq!(set_object(0x005f_c102, &mut []), Err(Error::SizeError));
+    }
+
+    #[test]
+    fn lengths_round_trip_at_every_form_boundary() {
+        for length in [0, 1, 0x7f, 0x80, 0xff, 0x100, 0x0bf7, 0xffff] {
+            let mut buffer = [0u8; 3];
+            let written = set_length(&mut buffer, length).expect("length fits");
+            assert_eq!(written, get_length_size(length), "{length}");
+
+            let mut parsed = 0;
+            assert_eq!(get_length(&buffer[..written], &mut parsed), written);
+            assert_eq!(parsed, length);
+        }
+    }
+
+    #[test]
+    fn length_that_does_not_fit_is_refused() {
+        // More than the long form can express.
+        assert_eq!(set_length(&mut [0u8; 3], 0x1_0000), Err(Error::SizeError));
+        // Buffer too small for the form the length needs.
+        assert_eq!(set_length(&mut [], 1), Err(Error::SizeError));
+        assert_eq!(set_length(&mut [0u8; 1], 0x80), Err(Error::SizeError));
+        assert_eq!(set_length(&mut [0u8; 2], 0x100), Err(Error::SizeError));
+    }
+
+    #[test]
+    fn tlv_write_then_parse() {
+        let mut buffer = [0u8; 300];
+        let value = [0x5a; 200];
+        let written = Tlv::write(&mut buffer, 0x53, &value).expect("fits");
+        assert_eq!(written, 1 + 2 + 200);
+
+        let (rest, tlv) = Tlv::parse(&buffer[..written + 2]).expect("well-formed");
+        assert_eq!(tlv.tag, 0x53);
+        assert_eq!(tlv.value, &value);
+        assert_eq!(rest.len(), 2);
+    }
+
+    #[test]
+    fn tlv_with_a_length_longer_than_the_data_is_refused() {
+        // Declares 5 bytes, provides 2.
+        assert_eq!(
+            Tlv::parse(&[0x53, 0x05, 0xaa, 0xbb]).err(),
+            Some(Error::SizeError)
+        );
+        assert_eq!(
+            Tlv::parse_single(Buffer::new(vec![0x53, 0x05, 0xaa, 0xbb]), 0x53).err(),
+            Some(Error::SizeError)
+        );
+        // Too short to hold a tag and a length at all.
+        assert_eq!(Tlv::parse(&[0x53]).err(), Some(Error::SizeError));
+        assert_eq!(Tlv::parse(&[]).err(), Some(Error::SizeError));
+    }
+
+    #[test]
+    fn parse_single_checks_the_tag() {
+        let object = Buffer::new(vec![0x53, 0x02, 0xaa, 0xbb]);
+        assert_eq!(
+            Tlv::parse_single(object.clone(), 0x53).map(|value| value.to_vec()),
+            Ok(vec![0xaa, 0xbb])
+        );
+        assert_eq!(
+            Tlv::parse_single(object, 0x70).err(),
+            Some(Error::GenericError)
+        );
+    }
 }

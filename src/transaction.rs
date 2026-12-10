@@ -540,9 +540,7 @@ impl<'tx> Transaction<'tx> {
         let mut indata = [0u8; 5];
         let templ = [0, Ins::GetData.code(), 0x3f, 0xff];
 
-        let mut inlen = indata.len();
-        let indata_remaining = set_object(object_id, &mut indata);
-        inlen -= indata_remaining.len();
+        let inlen = set_object(object_id, &mut indata)?;
 
         let response = self.transfer_data(&templ, &indata[..inlen], CB_BUF_MAX)?;
 
@@ -583,12 +581,8 @@ impl<'tx> Transaction<'tx> {
             return Err(Error::SizeError);
         }
 
-        let mut len = data.len();
-        let mut data_remaining = set_object(object_id, &mut data[..]);
-
-        let offset = Tlv::write(data_remaining, 0x53, indata)?;
-        data_remaining = &mut data_remaining[offset..];
-        len -= data_remaining.len();
+        let mut len = set_object(object_id, &mut data[..])?;
+        len += Tlv::write(&mut data[len..], 0x53, indata)?;
 
         let status_words = self
             .transfer_data(&templ, &data[..len], 255)?
