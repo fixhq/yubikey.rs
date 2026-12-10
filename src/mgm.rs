@@ -273,7 +273,7 @@ impl MgmKey {
         txn.set_mgm_key(self, require_touch)
             // Log a warning, since the device mgm key is corrupt or we're in a state
             // where we can't set the mgm key.
-            .inspect_err(|e| error!("could not set new derived mgm key, err = {}", e))?;
+            .inspect_err(|e| error!("could not set new mgm key, err = {}", e))?;
 
         // After this point, we've set the mgm key, so the function should succeed,
         // regardless of being able to set the metadata.

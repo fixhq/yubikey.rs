@@ -39,6 +39,7 @@ use crate::{
     mgm::MgmKey,
     piv,
     reader::{Context, Reader},
+    serialization::Tlv,
     transaction::{Connection, Transaction, check_pin_length},
 };
 use cipher::common::getrandom::SysRng;
@@ -69,6 +70,37 @@ pub(crate) const ADMIN_FLAGS_1_PUK_BLOCKED: u8 = 0x01;
 pub(crate) const KEY_CARDMGM: u8 = 0x9b;
 
 const TAG_DYN_AUTH: u8 = 0x7c;
+
+/// Fields inside the dynamic authentication template.
+const TAG_AUTH_WITNESS: u8 = 0x80;
+const TAG_AUTH_CHALLENGE: u8 = 0x81;
+const TAG_AUTH_RESPONSE: u8 = 0x82;
+
+/// Largest cipher block a management key algorithm uses (AES: 16 bytes).
+const MAX_AUTH_BLOCK: usize = 16;
+
+/// Extracts the one field a card's authentication reply must consist of: a
+/// dynamic authentication template (`7c`) holding exactly the field `tag`.
+///
+/// Anything else (another tag, more fields, bytes left over, a length that
+/// does not match the data) is [`Error::AuthenticationError`]. The reply is
+/// taken apart with the TLV parser rather than read at fixed offsets, so a
+/// reply of an unexpected shape is refused instead of being misread.
+fn dynamic_auth_field(reply: &[u8], tag: u8) -> Result<&[u8]> {
+    let (rest, template) = Tlv::parse(reply).map_err(|_| Error::AuthenticationError)?;
+
+    if !rest.is_empty() || template.tag != TAG_DYN_AUTH {
+        return Err(Error::AuthenticationError);
+    }
+
+    let (rest, field) = Tlv::parse(template.value).map_err(|_| Error::AuthenticationError)?;
+
+    if !rest.is_empty() || field.tag != tag {
+        return Err(Error::AuthenticationError);
+    }
+
+    Ok(field.value)
+}
 
 /// YubiKey serial number.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
@@ -479,55 +511,54 @@ impl YubiKey {
     pub fn authenticate(&mut self, mgm_key: &MgmKey) -> Result<()> {
         let txn = self.begin_transaction()?;
 
-        // get a challenge from the card
+        // Ask the card for a "witness": a random value encrypted with its
+        // management key.
         let card_response = Apdu::new(Ins::Authenticate)
             .params(mgm_key.algorithm_id().into(), KEY_CARDMGM)
-            .data([TAG_DYN_AUTH, 0x02, 0x80, 0x00])?
+            .data([TAG_DYN_AUTH, 0x02, TAG_AUTH_WITNESS, 0x00])?
             .transmit(&txn, 261)?;
 
-        if !card_response.is_success() || card_response.data().len() < 5 {
+        if !card_response.is_success() {
             return Err(Error::AuthenticationError);
         }
 
-        // send a response to the cards challenge and a challenge of our own.
-        let card_challenge = mgm_key.card_challenge(&card_response.data()[4..])?;
-        let challenge_len = card_challenge.len();
-
-        // If this exceeds a `u8` then the card is giving us unexpected data.
-        let auth_len = (2 + challenge_len + 2 + challenge_len)
-            .try_into()
+        // Decrypting it proves to the card that we hold the key. A witness
+        // that is not exactly one cipher block is not accepted.
+        let witness = dynamic_auth_field(card_response.data(), TAG_AUTH_WITNESS)?;
+        let decrypted_witness = mgm_key
+            .card_challenge(witness)
             .map_err(|_| Error::AuthenticationError)?;
 
-        let mut data = Vec::with_capacity(4 + challenge_len + 2 + challenge_len);
-        data.push(TAG_DYN_AUTH);
-        data.push(auth_len);
-        data.push(0x80);
-        data.push(challenge_len as u8);
-        data.extend_from_slice(&card_challenge);
-        data.push(0x81);
-        data.push(challenge_len as u8);
-
-        let mut host_challenge = vec![0u8; challenge_len];
+        // Send it back together with a challenge of our own.
+        let mut host_challenge = vec![0u8; decrypted_witness.len()];
         SysRng
             .try_fill_bytes(&mut host_challenge)
             .map_err(|_| Error::GenericError)?;
 
-        data.extend_from_slice(&host_challenge);
+        let mut fields = [0u8; 2 * (2 + MAX_AUTH_BLOCK)];
+        let mut fields_len = Tlv::write(&mut fields, TAG_AUTH_WITNESS, &decrypted_witness)?;
+        fields_len += Tlv::write(
+            &mut fields[fields_len..],
+            TAG_AUTH_CHALLENGE,
+            &host_challenge,
+        )?;
+
+        let mut data = [0u8; 2 + 2 * (2 + MAX_AUTH_BLOCK)];
+        let data_len = Tlv::write(&mut data, TAG_DYN_AUTH, &fields[..fields_len])?;
 
         let authentication = Apdu::new(Ins::Authenticate)
             .params(mgm_key.algorithm_id().into(), KEY_CARDMGM)
-            .data(data)?
+            .data(&data[..data_len])?
             .transmit(&txn, 261)?;
 
-        if !authentication.is_success() || authentication.data().len() < 4 + challenge_len {
+        if !authentication.is_success() {
             return Err(Error::AuthenticationError);
         }
 
-        // compare the response from the card with our challenge
-        mgm_key.check_challenge(
-            &host_challenge,
-            &authentication.data()[4..4 + challenge_len],
-        )
+        // The card proves it holds the key by returning our challenge
+        // encrypted. The comparison is constant time.
+        let response = dynamic_auth_field(authentication.data(), TAG_AUTH_RESPONSE)?;
+        mgm_key.check_challenge(&host_challenge, response)
     }
 
     /// Get the PIV keys contained in this YubiKey.
@@ -784,19 +815,16 @@ impl YubiKey {
 
         let response = Apdu::new(Ins::Authenticate)
             .params(algorithm.into(), KEY_CARDMGM)
-            .data([TAG_DYN_AUTH, 0x02, 0x81, 0x00])?
+            .data([TAG_DYN_AUTH, 0x02, TAG_AUTH_CHALLENGE, 0x00])?
             .transmit(&txn, 261)?;
 
         if !response.is_success() {
             return Err(Error::AuthenticationError);
         }
 
-        // 7c <len> 81 <len> <challenge>
-        Ok(response
-            .data()
-            .get(4..20)
-            .ok_or(Error::SizeError)?
-            .try_into()?)
+        dynamic_auth_field(response.data(), TAG_AUTH_CHALLENGE)?
+            .try_into()
+            .map_err(|_| Error::AuthenticationError)
     }
 
     /// Verify the response to a challenge from [`YubiKey::get_auth_challenge`].

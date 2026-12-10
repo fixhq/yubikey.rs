@@ -362,6 +362,87 @@ fn authenticate_rejects_a_card_that_answers_with_another_key() {
     card.assert_finished();
 }
 
+/// The first reply must be one template holding one witness of one cipher
+/// block. Anything else ends the exchange: no second command is sent.
+#[test]
+fn authenticate_refuses_a_malformed_witness_reply() {
+    let witness = "11 ".repeat(16);
+
+    for reply in [
+        // Wrong template tag.
+        format!("7d 12 80 10 {witness}"),
+        // Wrong field tag.
+        format!("7c 12 81 10 {witness}"),
+        // A second field after the witness.
+        format!("7c 14 80 10 {witness} 81 00"),
+        // Bytes after the template.
+        format!("7c 12 80 10 {witness} 00"),
+        // Witness shorter than a cipher block.
+        "7c 0a 80 08 11 11 11 11 11 11 11 11".to_string(),
+        // Length that runs past the data.
+        "7c 12 80 10 11 11".to_string(),
+        // Nothing at all.
+        String::new(),
+    ] {
+        let card = piv_card().expect("00 87 0a 9b 04 7c 02 80 00", &format!("{reply} 9000"));
+        let mut yubikey = YubiKey::replaying(&card);
+
+        let key = MgmKey::from_bytes(KEY, None).expect("AES-192 key");
+        assert_eq!(
+            yubikey.authenticate(&key),
+            Err(Error::AuthenticationError),
+            "reply {reply:?}"
+        );
+        card.assert_finished();
+    }
+}
+
+/// The second reply must be one template holding the card's response and
+/// nothing else, even if the response bytes themselves would be right.
+#[test]
+fn authenticate_refuses_a_malformed_final_reply() {
+    let card_key: [u8; 24] = core::array::from_fn(|i| i as u8);
+    let witness = [0x11u8; 16];
+
+    // How to wrap the (correct) encrypted challenge into a reply.
+    type Wrap = fn(&[u8]) -> Vec<u8>;
+    let wrappers: [Wrap; 4] = [
+        // Wrong field tag.
+        |response| [&hex("7c 12 81 10")[..], response].concat(),
+        // Extra bytes after the response field.
+        |response| [&hex("7c 14 82 10")[..], response, &[0x83, 0x00]].concat(),
+        // Bytes after the template.
+        |response| [&hex("7c 12 82 10")[..], response, &[0x00]].concat(),
+        // Response cut short.
+        |response| [&hex("7c 0a 82 08")[..], &response[..8]].concat(),
+    ];
+
+    for wrap in wrappers {
+        let card = piv_card()
+            .expect(
+                "00 87 0a 9b 04 7c 02 80 00",
+                &format!(
+                    "7c 12 80 10 {} 9000",
+                    aes192_encrypt(&card_key, &witness)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                ),
+            )
+            .respond_with(move |command| {
+                let challenge = &command[command.len() - 16..];
+                let mut reply = wrap(&aes192_encrypt(&card_key, challenge));
+                reply.extend_from_slice(&[0x90, 0x00]);
+                reply
+            });
+        let mut yubikey = YubiKey::replaying(&card);
+
+        let key = MgmKey::from_bytes(card_key, None).expect("AES-192 key");
+        assert_eq!(yubikey.authenticate(&key), Err(Error::AuthenticationError));
+        card.assert_finished();
+    }
+}
+
 // --- Certificates ---
 
 const GET_9C_CERTIFICATE: &str = "00 cb 3f ff 05 5c 03 5f c1 0a";
