@@ -182,6 +182,18 @@ impl Display for Version {
     }
 }
 
+/// Checks the attempt counts for [`YubiKey::set_pin_retries`].
+///
+/// Zero attempts would leave a PIN or PUK that is blocked from the start.
+#[cfg(feature = "untested")]
+fn check_retry_counts(pin_tries: u8, puk_tries: u8) -> Result<()> {
+    if pin_tries == 0 || puk_tries == 0 {
+        return Err(Error::RangeError);
+    }
+
+    Ok(())
+}
+
 /// Picks the single usable device out of the results of opening every reader.
 ///
 /// `release` is called for every opened device that is not returned.
@@ -548,13 +560,20 @@ impl YubiKey {
             .remaining_retries()
     }
 
-    /// Set the number of PIN retries.
+    /// Set how many attempts the PIN and the PUK allow before they block.
+    ///
+    /// # This resets the PIN and the PUK
+    ///
+    /// The device sets both back to their factory defaults (`123456` and
+    /// `12345678`) as part of this command. Set new values with
+    /// [`YubiKey::change_pin`] and [`YubiKey::change_puk`] straight afterwards.
+    ///
+    /// Both counts must be at least 1; zero is refused with
+    /// [`Error::RangeError`] and nothing is sent. The management key must be
+    /// authenticated and the PIN verified first.
     #[cfg(feature = "untested")]
     pub fn set_pin_retries(&mut self, pin_tries: u8, puk_tries: u8) -> Result<()> {
-        // Special case: if either retry count is 0, it's a successful no-op
-        if pin_tries == 0 || puk_tries == 0 {
-            return Ok(());
-        }
+        check_retry_counts(pin_tries, puk_tries)?;
 
         let txn = self.begin_transaction()?;
 
@@ -865,6 +884,19 @@ mod tests {
         let released = RefCell::new(Vec::new());
         let result = select_only(candidates, |device| released.borrow_mut().push(device));
         (result, released.into_inner())
+    }
+
+    #[cfg(feature = "untested")]
+    #[test]
+    fn retry_counts_of_zero_are_refused() {
+        use super::check_retry_counts;
+
+        assert_eq!(check_retry_counts(3, 3), Ok(()));
+        assert_eq!(check_retry_counts(1, 255), Ok(()));
+
+        assert_eq!(check_retry_counts(0, 3), Err(Error::RangeError));
+        assert_eq!(check_retry_counts(3, 0), Err(Error::RangeError));
+        assert_eq!(check_retry_counts(0, 0), Err(Error::RangeError));
     }
 
     #[test]
