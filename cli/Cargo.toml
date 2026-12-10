@@ -23,7 +23,7 @@ once_cell = "1.21.4"
 sha2.workspace = true
 termcolor = "1.4.1"
 x509-cert.workspace = true
-yubikey = { version = "=0.9.0-pre.0", path = ".." }
+yubikey = { version = "0.9.0-pre.0", path = ".." }
 
 [lints]
 workspace = true
