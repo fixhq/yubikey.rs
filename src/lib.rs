@@ -70,7 +70,7 @@ pub use crate::{
     policy::{PinPolicy, TouchPolicy},
     reader::Context,
     setting::{Setting, SettingSource},
-    yubikey::{CachedPin, Serial, Version, YubiKey},
+    yubikey::{Serial, Version, YubiKey},
 };
 
 #[cfg(feature = "untested")]

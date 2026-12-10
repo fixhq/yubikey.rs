@@ -75,9 +75,6 @@ pub(crate) const KEY_CARDMGM: u8 = 0x9b;
 
 const TAG_DYN_AUTH: u8 = 0x7c;
 
-/// Cached YubiKey PIN.
-pub type CachedPin = zeroize::Zeroizing<Vec<u8>>;
-
 /// YubiKey serial number.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct Serial(pub u32);
@@ -172,12 +169,13 @@ impl Display for Version {
 ///
 /// Almost all functionality in this library will require an open session
 /// with a YubiKey which is represented by this type.
+///
+/// The PIN is never stored: [`YubiKey::verify_pin`] sends it to the device and
+/// keeps no copy, so nothing here holds it after the call returns.
 // TODO(tarcieri): reduce coupling to internal fields via `pub(crate)`
-#[cfg_attr(not(feature = "untested"), allow(dead_code))]
 pub struct YubiKey {
     pub(crate) card: Card,
     pub(crate) name: String,
-    pub(crate) pin: Option<CachedPin>,
     pub(crate) version: Version,
     pub(crate) serial: Serial,
 }
@@ -275,6 +273,11 @@ impl YubiKey {
     }
 
     /// Reconnect to a YubiKey.
+    ///
+    /// The card is reset, which clears PIN verification and management key
+    /// authentication. The PIN is not kept by this type, so call
+    /// [`YubiKey::verify_pin`] (and [`YubiKey::authenticate`] if needed) again
+    /// afterwards.
     #[cfg(feature = "untested")]
     pub fn reconnect(&mut self) -> Result<()> {
         info!("trying to reconnect to current reader");
@@ -285,16 +288,8 @@ impl YubiKey {
             pcsc::Disposition::ResetCard,
         )?;
 
-        let pin = self.pin.clone();
-
         let txn = Transaction::new(&mut self.card)?;
-        txn.select_piv_application()?;
-
-        if let Some(p) = &pin {
-            txn.verify_pin(p)?;
-        }
-
-        Ok(())
+        txn.select_piv_application()
     }
 
     /// Disconnect from the YubiKey.
@@ -313,7 +308,6 @@ impl YubiKey {
         let Self {
             card,
             name,
-            pin,
             version,
             serial,
         } = self;
@@ -323,7 +317,6 @@ impl YubiKey {
                 Self {
                     card,
                     name,
-                    pin,
                     version,
                     serial,
                 },
@@ -478,17 +471,11 @@ impl YubiKey {
     }
 
     /// Verify device PIN.
+    ///
+    /// The PIN is sent to the device and not retained.
     pub fn verify_pin(&mut self, pin: &[u8]) -> Result<()> {
-        {
-            let txn = self.begin_transaction()?;
-            txn.verify_pin(pin)?;
-        }
-
-        if !pin.is_empty() {
-            self.pin = Some(pin.to_vec().into())
-        }
-
-        Ok(())
+        let txn = self.begin_transaction()?;
+        txn.verify_pin(pin)
     }
 
     /// Get the number of PIN retries.
@@ -535,16 +522,8 @@ impl YubiKey {
     /// The default PIN code is `123456`.
     #[cfg(feature = "untested")]
     pub fn change_pin(&mut self, current_pin: &[u8], new_pin: &[u8]) -> Result<()> {
-        {
-            let txn = self.begin_transaction()?;
-            txn.change_ref(ChangeRefAction::ChangePin, current_pin, new_pin)?;
-        }
-
-        if !new_pin.is_empty() {
-            self.pin = Some(new_pin.to_vec().into());
-        }
-
-        Ok(())
+        let txn = self.begin_transaction()?;
+        txn.change_ref(ChangeRefAction::ChangePin, current_pin, new_pin)
     }
 
     /// Set PIN last changed.
@@ -780,7 +759,6 @@ impl<'a> TryFrom<&'a Reader<'_>> for YubiKey {
                 let yubikey = YubiKey {
                     card,
                     name: String::from(reader.name()),
-                    pin: None,
                     version,
                     serial,
                 };
