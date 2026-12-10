@@ -225,16 +225,14 @@ impl MgmKey {
 
     /// Gets the factory default management key for the given YubiKey's firmware
     /// version, which is an AES-192 key on every supported version.
+    ///
+    /// This key is published by Yubico and is the same on every YubiKey, so it
+    /// protects nothing. Use it to authenticate to a new or reset device, then
+    /// replace it. There is deliberately no one-call way to put it back on a
+    /// device: doing that takes an explicit
+    /// `MgmKey::get_default(..)?.set_manual(..)`.
     pub fn get_default(_yubikey: &YubiKey) -> Result<Self> {
         Ok(Self(MgmKeyKind::Aes192(DEFAULT_MGM_KEY.into())))
-    }
-
-    /// Resets the management key for the given YubiKey to the default value for that
-    /// Yubikey's firmware version.
-    ///
-    /// This will wipe any metadata related to derived and PIN-protected management keys.
-    pub fn set_default(yubikey: &mut YubiKey) -> Result<()> {
-        Self::get_default(yubikey)?.set_manual(yubikey, false)
     }
 
     /// Get protected management key (MGM)

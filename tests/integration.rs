@@ -212,7 +212,7 @@ fn test_set_mgmkey() {
     assert!(yubikey.authenticate(&manual).is_ok());
 
     // Set back to the default management key.
-    assert!(MgmKey::set_default(&mut yubikey).is_ok());
+    assert!(default_key.set_manual(&mut yubikey, false).is_ok());
     assert!(MgmKey::get_protected(&mut yubikey).is_err());
     assert!(yubikey.authenticate(&protected).is_err());
     assert!(yubikey.authenticate(&manual).is_err());
