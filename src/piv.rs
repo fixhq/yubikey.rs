@@ -614,15 +614,64 @@ impl Key {
     }
 }
 
+/// What key generation or import does when the slot already holds a private
+/// key.
+///
+/// The device itself replaces the key without asking, and a replaced private
+/// key cannot be recovered, so the caller has to choose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExistingKey {
+    /// Keep it: fail with [`Error::SlotOccupied`] and leave the slot untouched.
+    Keep,
+
+    /// Replace it. The private key currently in the slot is destroyed.
+    Replace,
+}
+
+/// Decides whether a key may be written to `slot`.
+///
+/// `metadata` reads the slot's metadata from the device. It is only called
+/// when the existing key is to be kept.
+fn check_existing_key(
+    slot: SlotId,
+    existing_key: ExistingKey,
+    metadata: impl FnOnce() -> Result<SlotMetadata>,
+) -> Result<()> {
+    if existing_key == ExistingKey::Replace {
+        return Ok(());
+    }
+
+    match metadata() {
+        // The device reports no key in this slot.
+        Err(Error::NotFound) => Ok(()),
+        // A key is there. That includes a key of a type this library refuses
+        // or does not know, which the metadata parser reports as an error.
+        Ok(_) | Err(Error::NotSupported) | Err(Error::AlgorithmError) => {
+            Err(Error::SlotOccupied { slot })
+        }
+        // Could not find out: do not risk destroying a key.
+        Err(e) => Err(e),
+    }
+}
+
 /// Generate new key.
+///
+/// `existing_key` says what to do if `slot` already holds a private key. With
+/// [`ExistingKey::Keep`] the slot is checked first, inside the same
+/// transaction, and [`Error::SlotOccupied`] is returned without changing it.
 pub fn generate(
     yubikey: &mut YubiKey,
     slot: SlotId,
     algorithm: AlgorithmId,
     pin_policy: PinPolicy,
     touch_policy: TouchPolicy,
+    existing_key: ExistingKey,
 ) -> Result<SubjectPublicKeyInfoOwned> {
+    slot.ensure_key_slot()?;
+
     let txn = yubikey.begin_transaction()?;
+
+    check_existing_key(slot, existing_key, || txn.get_metadata(slot))?;
 
     let templ = [0, Ins::GenerateAsymmetric.code(), 0, slot.into()];
 
@@ -678,6 +727,7 @@ fn write_key(
     pin_policy: PinPolicy,
     touch_policy: TouchPolicy,
     algorithm: AlgorithmId,
+    existing_key: ExistingKey,
 ) -> Result<()> {
     slot.ensure_key_slot()?;
 
@@ -714,6 +764,8 @@ fn write_key(
     offset += touch_policy.write(&mut key_data[offset..])?;
 
     let txn = yubikey.begin_transaction()?;
+
+    check_existing_key(slot, existing_key, || txn.get_metadata(slot))?;
 
     let status_words = txn
         .transfer_data(&templ, &key_data[..offset], 256)?
@@ -803,6 +855,9 @@ impl RsaKeyData {
 
 /// Imports a private RSA encryption or signing key into the YubiKey.
 ///
+/// `existing_key` says what to do if `slot` already holds a private key; see
+/// [`ExistingKey`].
+///
 /// Errors if `algorithm` isn't `AlgorithmId::Rsa2048`, `AlgorithmId::Rsa3072` or `AlgorithmId::Rsa4096`.
 #[cfg(feature = "untested")]
 pub fn import_rsa_key(
@@ -812,6 +867,7 @@ pub fn import_rsa_key(
     key_data: RsaKeyData,
     touch_policy: TouchPolicy,
     pin_policy: PinPolicy,
+    existing_key: ExistingKey,
 ) -> Result<()> {
     match algorithm {
         AlgorithmId::Rsa2048 | AlgorithmId::Rsa3072 | AlgorithmId::Rsa4096 => (),
@@ -830,12 +886,23 @@ pub fn import_rsa_key(
         key_data.qinv.as_slice(),
     ];
 
-    write_key(yubikey, slot, params, pin_policy, touch_policy, algorithm)?;
+    write_key(
+        yubikey,
+        slot,
+        params,
+        pin_policy,
+        touch_policy,
+        algorithm,
+        existing_key,
+    )?;
 
     Ok(())
 }
 
 /// Imports a private ECC encryption or signing key into the YubiKey.
+///
+/// `existing_key` says what to do if `slot` already holds a private key; see
+/// [`ExistingKey`].
 ///
 /// Errors if `algorithm` isn't `AlgorithmId::EccP256` or ` AlgorithmId::EccP384`.
 #[cfg(feature = "untested")]
@@ -846,6 +913,7 @@ pub fn import_ecc_key(
     key_data: &[u8],
     touch_policy: TouchPolicy,
     pin_policy: PinPolicy,
+    existing_key: ExistingKey,
 ) -> Result<()> {
     match algorithm {
         AlgorithmId::EccP256 | AlgorithmId::EccP384 => (),
@@ -858,12 +926,23 @@ pub fn import_ecc_key(
 
     let params = vec![key_data];
 
-    write_key(yubikey, slot, params, pin_policy, touch_policy, algorithm)?;
+    write_key(
+        yubikey,
+        slot,
+        params,
+        pin_policy,
+        touch_policy,
+        algorithm,
+        existing_key,
+    )?;
 
     Ok(())
 }
 
 /// Imports a private ECDH/EdDSA encryption or signing key into the YubiKey.
+///
+/// `existing_key` says what to do if `slot` already holds a private key; see
+/// [`ExistingKey`].
 ///
 /// Errors if `algorithm` isn't `AlgorithmId::Ed25519` or ` AlgorithmId::X25519`.
 #[cfg(feature = "untested")]
@@ -874,6 +953,7 @@ pub fn import_cv_key(
     key_data: &[u8],
     touch_policy: TouchPolicy,
     pin_policy: PinPolicy,
+    existing_key: ExistingKey,
 ) -> Result<()> {
     match algorithm {
         AlgorithmId::Ed25519 | AlgorithmId::X25519 => (),
@@ -886,7 +966,15 @@ pub fn import_cv_key(
 
     let params = vec![key_data];
 
-    write_key(yubikey, slot, params, pin_policy, touch_policy, algorithm)?;
+    write_key(
+        yubikey,
+        slot,
+        params,
+        pin_policy,
+        touch_policy,
+        algorithm,
+        existing_key,
+    )?;
 
     Ok(())
 }
@@ -1310,9 +1398,77 @@ impl From<SlotAlgorithmId> for u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AlgorithmId, ManagementSlotId, SLOTS, SlotAlgorithmId, SlotId};
-    use crate::{Error, MgmAlgorithmId};
-    use std::collections::HashSet;
+    use super::{
+        AlgorithmId, ExistingKey, ManagementSlotId, SLOTS, SlotAlgorithmId, SlotId, SlotMetadata,
+        check_existing_key,
+    };
+    use crate::{Error, MgmAlgorithmId, Result};
+    use std::{cell::Cell, collections::HashSet};
+
+    const SLOT: SlotId = SlotId::Signature;
+
+    fn occupied() -> Result<SlotMetadata> {
+        Ok(SlotMetadata {
+            algorithm: SlotAlgorithmId::Asymmetric(AlgorithmId::EccP256),
+            policy: None,
+            origin: None,
+            public: None,
+            default: None,
+            retries: None,
+        })
+    }
+
+    #[test]
+    fn keep_refuses_an_occupied_slot() {
+        assert_eq!(
+            check_existing_key(SLOT, ExistingKey::Keep, occupied),
+            Err(Error::SlotOccupied { slot: SLOT })
+        );
+    }
+
+    #[test]
+    fn keep_allows_an_empty_slot() {
+        assert_eq!(
+            check_existing_key(SLOT, ExistingKey::Keep, || Err(Error::NotFound)),
+            Ok(())
+        );
+    }
+
+    /// A key of a type this library refuses (RSA-1024) or does not know still
+    /// occupies the slot.
+    #[test]
+    fn keep_refuses_a_slot_holding_an_unsupported_key() {
+        for error in [Error::NotSupported, Error::AlgorithmError] {
+            assert_eq!(
+                check_existing_key(SLOT, ExistingKey::Keep, || Err(error)),
+                Err(Error::SlotOccupied { slot: SLOT })
+            );
+        }
+    }
+
+    /// If the slot cannot be inspected, nothing is written.
+    #[test]
+    fn keep_fails_closed_when_the_slot_cannot_be_read() {
+        for error in [Error::GenericError, Error::ParseError, Error::SizeError] {
+            assert_eq!(
+                check_existing_key(SLOT, ExistingKey::Keep, || Err(error)),
+                Err(error)
+            );
+        }
+    }
+
+    #[test]
+    fn replace_does_not_inspect_the_slot() {
+        let inspected = Cell::new(false);
+
+        let result = check_existing_key(SLOT, ExistingKey::Replace, || {
+            inspected.set(true);
+            occupied()
+        });
+
+        assert_eq!(result, Ok(()));
+        assert!(!inspected.get());
+    }
 
     /// 1024-bit RSA (0x06) and a 3DES management key (0x03) are known and
     /// refused; an unknown identifier is a different error.

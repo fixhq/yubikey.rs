@@ -20,7 +20,7 @@ use x509_cert::{der::Encode, name::Name, serial_number::SerialNumber, time::Vali
 use yubikey::{
     Error, MgmKey, PinPolicy, Serial, TouchPolicy, YubiKey,
     certificate::{Certificate, yubikey_signer},
-    piv::{self, AlgorithmId, Key, ManagementSlotId, RetiredSlotId, SlotId},
+    piv::{self, AlgorithmId, ExistingKey, Key, ManagementSlotId, RetiredSlotId, SlotId},
 };
 
 /// Read a DER tag+length and return the byte range of the full TLV and the offset after it.
@@ -239,6 +239,7 @@ fn generate_self_signed_cert<KT: yubikey_signer::KeyType>() -> Certificate {
         KT::ALGORITHM,
         PinPolicy::Default,
         TouchPolicy::Default,
+        ExistingKey::Replace,
     )
     .unwrap();
 
@@ -263,6 +264,44 @@ fn generate_self_signed_cert<KT: yubikey_signer::KeyType>() -> Certificate {
     let cert = cert_result.unwrap();
     trace!("cert: {:?}", cert);
     cert
+}
+
+/// Generating into an occupied slot is refused unless the caller asks for the
+/// existing key to be replaced, and a refusal leaves that key in place.
+#[test]
+#[ignore]
+fn generate_keeps_existing_key_unless_told_to_replace() {
+    let mut yubikey = YUBIKEY.lock().unwrap();
+    let default_key = MgmKey::get_default(&yubikey).unwrap();
+
+    assert!(yubikey.verify_pin(b"123456").is_ok());
+    assert!(yubikey.authenticate(&default_key).is_ok());
+
+    let slot = SlotId::Retired(RetiredSlotId::R1);
+
+    let first = piv::generate(
+        &mut yubikey,
+        slot,
+        AlgorithmId::EccP256,
+        PinPolicy::Default,
+        TouchPolicy::Default,
+        ExistingKey::Replace,
+    )
+    .unwrap();
+
+    let refused = piv::generate(
+        &mut yubikey,
+        slot,
+        AlgorithmId::EccP256,
+        PinPolicy::Default,
+        TouchPolicy::Default,
+        ExistingKey::Keep,
+    );
+    assert_eq!(refused.err(), Some(Error::SlotOccupied { slot }));
+
+    // The key generated first is still the one in the slot.
+    let metadata = piv::metadata(&mut yubikey, slot).unwrap();
+    assert_eq!(metadata.public, Some(first));
 }
 
 #[test]
@@ -304,6 +343,7 @@ fn generate_rsa3072() {
         AlgorithmId::Rsa3072,
         PinPolicy::Default,
         TouchPolicy::Default,
+        ExistingKey::Replace,
     );
 
     match generated {
@@ -430,6 +470,7 @@ fn test_read_metadata() {
         AlgorithmId::EccP256,
         PinPolicy::Default,
         TouchPolicy::Default,
+        ExistingKey::Replace,
     )
     .unwrap();
 
