@@ -220,7 +220,7 @@ impl BuilderProfile for SelfSigned {
 
 /// Read certificate
 pub(crate) fn read_certificate(txn: &Transaction<'_>, slot: SlotId) -> Result<Buffer> {
-    let object_id = slot.object_id();
+    let object_id = slot.object_id()?;
 
     let buf = match txn.fetch_object(object_id) {
         Ok(b) => b,
@@ -250,7 +250,7 @@ pub(crate) fn write_certificate(
     data: Option<&[u8]>,
     certinfo: CertInfo,
 ) -> Result<()> {
-    let object_id = slot.object_id();
+    let object_id = slot.object_id()?;
 
     if let Some(data) = data {
         let mut buf = [0u8; CB_OBJ_MAX];

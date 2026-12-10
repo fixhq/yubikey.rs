@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependencies Upgraded 2026-12-09: `rsa 0.10.0` (final release) and `ecdsa 0.17.1` (`0.17.0` was yanked); all requirements now name full versions
 - MSRV is now 1.100
 - 2024 edition upgrade
+- Fix: Management slots (PIN, PUK, management key) no longer alias the Key Management (9d) and Retired 3 certificate objects. `piv::SLOTS` now lists the 25 key slots only, and certificate, key generation, import, attestation, signing and decryption calls return `Error::ArgumentError` for a management slot
 
 ### Added
 

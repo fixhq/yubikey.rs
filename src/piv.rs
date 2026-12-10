@@ -203,16 +203,33 @@ impl FromStr for SlotId {
 }
 
 impl SlotId {
-    /// Returns the [`ObjectId`] that corresponds to a given [`SlotId`].
-    pub(crate) fn object_id(self) -> ObjectId {
+    /// Returns the [`ObjectId`] of the certificate data object for this slot.
+    ///
+    /// Management slots (PIN, PUK, management key) hold no certificate and
+    /// have no data object, so they return [`Error::ArgumentError`] rather
+    /// than the ID of some other slot's certificate.
+    pub(crate) fn object_id(self) -> Result<ObjectId> {
         match self {
-            SlotId::Authentication => 0x005f_c105,
-            SlotId::Signature => 0x005f_c10a,
-            SlotId::KeyManagement => 0x005f_c10b,
-            SlotId::CardAuthentication => 0x005f_c101,
-            SlotId::Retired(retired) => retired.object_id(),
-            SlotId::Management(mgmt) => mgmt.object_id(),
-            SlotId::Attestation => 0x005f_ff01,
+            SlotId::Authentication => Ok(0x005f_c105),
+            SlotId::Signature => Ok(0x005f_c10a),
+            SlotId::KeyManagement => Ok(0x005f_c10b),
+            SlotId::CardAuthentication => Ok(0x005f_c101),
+            SlotId::Retired(retired) => Ok(retired.object_id()),
+            SlotId::Attestation => Ok(0x005f_ff01),
+            SlotId::Management(_) => Err(Error::ArgumentError),
+        }
+    }
+
+    /// Returns [`Error::ArgumentError`] unless this slot can hold an
+    /// asymmetric key.
+    ///
+    /// Management slots only identify the PIN, PUK and management key (for
+    /// example when reading slot metadata); key generation, import,
+    /// attestation, signing and decryption must refuse them.
+    pub(crate) fn ensure_key_slot(self) -> Result<()> {
+        match self {
+            SlotId::Management(_) => Err(Error::ArgumentError),
+            _ => Ok(()),
         }
     }
 }
@@ -419,35 +436,13 @@ impl Display for ManagementSlotId {
     }
 }
 
-impl ManagementSlotId {
-    /// Returns the [`ObjectId`] that corresponds to a given [`ManagementSlotId`].
-    ///
-    /// These correspond to the "BER-TLV Tag" values from Table 3 of [NIST SP 800-73-4]:
-    /// "Object Identifiers of the PIV Data Objects for Interoperable Use".
-    ///
-    /// [NIST SP 800-73-4]: https://csrc.nist.gov/publications/detail/sp/800-73/4/final
-    pub(crate) fn object_id(self) -> ObjectId {
-        match self {
-            // Data Object: "X.509 Certificate for Key Management"
-            // OID: 2.16.840.1.101.3.7.2.1.2
-            // BER-TLV Tag: '5FC10B'
-            ManagementSlotId::Pin => 0x005f_c10b,
-
-            // Data Object: "Key History Object"
-            // OID: 2.16.840.1.101.3.7.2.96.96
-            // BER-TLV Tag: '5FC10C'
-            ManagementSlotId::Puk => 0x005f_c10c,
-
-            // Data Object: "Retired X.509 Certificate for Key Management 3"
-            // OID: 2.16.840.1.101.3.7.2.16.3
-            // BER-TLV Tag: '5FC10F'
-            ManagementSlotId::Management => 0x005f_c10f,
-        }
-    }
-}
-
-/// Personal Identity Verification (PIV) key slots
-pub const SLOTS: [SlotId; 28] = [
+/// Personal Identity Verification (PIV) key slots: every slot that can hold a
+/// private key and its certificate.
+///
+/// The management slots ([`SlotId::Management`]) are not listed. They identify
+/// the PIN, PUK and management key for [`metadata`] and hold no key or
+/// certificate.
+pub const SLOTS: [SlotId; 25] = [
     SlotId::Authentication,
     SlotId::Signature,
     SlotId::KeyManagement,
@@ -473,9 +468,6 @@ pub const SLOTS: [SlotId; 28] = [
     SlotId::Retired(RetiredSlotId::R19),
     SlotId::Retired(RetiredSlotId::R20),
     SlotId::CardAuthentication,
-    SlotId::Management(ManagementSlotId::Pin),
-    SlotId::Management(ManagementSlotId::Puk),
-    SlotId::Management(ManagementSlotId::Management),
 ];
 
 /// Algorithm identifiers
@@ -637,6 +629,8 @@ pub fn generate(
     const SZ_ROCA_BLOCK_ADMIN: &str = "was blocked due to an administrator configuration setting.";
     const SZ_ROCA_DEFAULT: &str = "was blocked by default because the generated key would be factorable (CVE-2017-15361, ROCA).  Set Enable_Unsafe_Keygen_ROCA=1 to override, which is strongly discouraged.";
 
+    slot.ensure_key_slot()?;
+
     let setting_roca: setting::Setting;
 
     match algorithm {
@@ -744,6 +738,8 @@ fn write_key(
     touch_policy: TouchPolicy,
     algorithm: AlgorithmId,
 ) -> Result<()> {
+    slot.ensure_key_slot()?;
+
     let mut key_data = Buffer::new(vec![0u8; KEYDATA_LEN]);
     let templ = [0, Ins::ImportKey.code(), algorithm.into(), slot.into()];
     let mut offset = 0;
@@ -962,6 +958,8 @@ pub fn import_cv_key(
 /// <https://developers.yubico.com/PIV/Introduction/PIV_attestation.html>
 #[cfg(feature = "untested")]
 pub fn attest(yubikey: &mut YubiKey, key: SlotId) -> Result<Buffer> {
+    key.ensure_key_slot()?;
+
     let templ = [0, Ins::Attest.code(), key.into(), 0];
     let txn = yubikey.begin_transaction()?;
     let response = txn.transfer_data(&templ, &[], CB_OBJ_MAX)?;
@@ -990,6 +988,8 @@ pub fn sign_data(
     algorithm: AlgorithmId,
     key: SlotId,
 ) -> Result<Buffer> {
+    key.ensure_key_slot()?;
+
     let txn = yubikey.begin_transaction()?;
 
     // don't attempt to reselect in crypt operations to avoid problems with PIN_ALWAYS
@@ -1004,6 +1004,8 @@ pub fn decrypt_data(
     algorithm: AlgorithmId,
     key: SlotId,
 ) -> Result<Buffer> {
+    key.ensure_key_slot()?;
+
     let txn = yubikey.begin_transaction()?;
 
     // don't attempt to reselect in crypt operations to avoid problems with PIN_ALWAYS
@@ -1369,6 +1371,54 @@ impl From<SlotAlgorithmId> for u8 {
             SlotAlgorithmId::PinPuk => 0xff,
             SlotAlgorithmId::Management(oth) => oth.into(),
             SlotAlgorithmId::Asymmetric(oth) => oth.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ManagementSlotId, SLOTS, SlotId};
+    use crate::Error;
+    use std::collections::HashSet;
+
+    const MANAGEMENT_SLOTS: [SlotId; 3] = [
+        SlotId::Management(ManagementSlotId::Pin),
+        SlotId::Management(ManagementSlotId::Puk),
+        SlotId::Management(ManagementSlotId::Management),
+    ];
+
+    #[test]
+    fn slots_have_unique_object_ids() {
+        let mut seen = HashSet::new();
+        for slot in SLOTS {
+            let object_id = slot.object_id().expect("key slot has a certificate object");
+            assert!(
+                seen.insert(object_id),
+                "{slot} shares object ID {object_id:#x} with another slot"
+            );
+        }
+        assert_eq!(seen.len(), SLOTS.len());
+    }
+
+    #[test]
+    fn slots_have_unique_slot_bytes() {
+        let bytes: HashSet<u8> = SLOTS.iter().map(|&slot| slot.into()).collect();
+        assert_eq!(bytes.len(), SLOTS.len());
+    }
+
+    #[test]
+    fn slots_are_all_key_slots() {
+        for slot in SLOTS {
+            assert_eq!(slot.ensure_key_slot(), Ok(()), "{slot}");
+        }
+    }
+
+    #[test]
+    fn management_slots_have_no_certificate_object() {
+        for slot in MANAGEMENT_SLOTS {
+            assert!(!SLOTS.contains(&slot), "{slot} must not be listed in SLOTS");
+            assert_eq!(slot.object_id(), Err(Error::ArgumentError), "{slot}");
+            assert_eq!(slot.ensure_key_slot(), Err(Error::ArgumentError), "{slot}");
         }
     }
 }
