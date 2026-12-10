@@ -39,11 +39,10 @@ use crate::{
     mgm::MgmKey,
     piv,
     reader::{Context, Reader},
-    transaction::Transaction,
+    transaction::{Connection, Transaction, check_pin_length},
 };
 use cipher::common::getrandom::SysRng;
 use log::{error, info};
-use pcsc::Card;
 use rand_core::TryRng;
 use std::{
     fmt::{self, Display},
@@ -265,7 +264,7 @@ fn select_only<T>(
 /// keeps no copy, so nothing here holds it after the call returns.
 // TODO(tarcieri): reduce coupling to internal fields via `pub(crate)`
 pub struct YubiKey {
-    pub(crate) card: Card,
+    pub(crate) card: Connection,
     pub(crate) name: String,
     pub(crate) version: Version,
     pub(crate) serial: Serial,
@@ -362,13 +361,9 @@ impl YubiKey {
     pub fn reconnect(&mut self) -> Result<()> {
         info!("trying to reconnect to current reader");
 
-        self.card.reconnect(
-            pcsc::ShareMode::Shared,
-            pcsc::Protocols::T1,
-            pcsc::Disposition::ResetCard,
-        )?;
+        self.card.reconnect()?;
 
-        let txn = Transaction::new(&mut self.card)?;
+        let txn = self.card.transaction()?;
         txn.select_piv_application()
     }
 
@@ -400,7 +395,7 @@ impl YubiKey {
                     version,
                     serial,
                 },
-                e.into(),
+                e,
             )
         })
     }
@@ -411,7 +406,7 @@ impl YubiKey {
     /// checked every time.
     pub(crate) fn begin_transaction(&mut self) -> Result<Transaction<'_>> {
         // TODO(tarcieri): reconnect support
-        let txn = Transaction::new(&mut self.card)?;
+        let txn = self.card.transaction()?;
         txn.ensure_piv_selected()?;
         Ok(txn)
     }
@@ -424,7 +419,22 @@ impl YubiKey {
     /// immediately after the PIN is verified, and the response to an
     /// authentication challenge must come immediately after the challenge.
     pub(crate) fn begin_transaction_without_reselect(&mut self) -> Result<Transaction<'_>> {
-        Transaction::new(&mut self.card)
+        self.card.transaction()
+    }
+
+    /// A `YubiKey` on firmware 5.7.2 that talks to a scripted card.
+    #[cfg(test)]
+    pub(crate) fn replaying(replay: &crate::transaction::replay::Replay) -> Self {
+        Self {
+            card: Connection::Replay(replay.clone()),
+            name: String::from("scripted card"),
+            version: Version {
+                major: 5,
+                minor: 7,
+                patch: 2,
+            },
+            serial: Serial(12_345_678),
+        }
     }
 
     /// Get the name of the associated PC/SC card reader.
@@ -559,6 +569,10 @@ impl YubiKey {
     ///
     /// The PIN is sent to the device and not retained.
     pub fn verify_pin(&mut self, pin: &[u8]) -> Result<()> {
+        // Checked before the transaction starts, so that truly nothing is
+        // sent for a PIN that cannot be valid.
+        check_pin_length(pin)?;
+
         let txn = self.begin_transaction()?;
         txn.verify_pin(pin)
     }
@@ -828,14 +842,15 @@ impl<'a> TryFrom<&'a Reader<'_>> for YubiKey {
     type Error = Error;
 
     fn try_from(reader: &'a Reader<'_>) -> Result<Self> {
-        let mut card = reader
-            .connect()
-            .inspect_err(|e| error!("error connecting to reader '{}': {}", reader.name(), e))?;
+        let mut card =
+            Connection::from(reader.connect().inspect_err(|e| {
+                error!("error connecting to reader '{}': {}", reader.name(), e)
+            })?);
 
         info!("connected to reader: {}", reader.name());
 
         let mut app_version_serial = || -> Result<(Version, Serial)> {
-            let txn = Transaction::new(&mut card)?;
+            let txn = card.transaction()?;
             txn.select_piv_application()?;
 
             let v = txn.get_version()?;

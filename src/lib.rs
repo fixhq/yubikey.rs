@@ -53,6 +53,8 @@ mod msroots;
 pub mod piv;
 mod policy;
 pub mod reader;
+#[cfg(test)]
+mod replay_tests;
 mod serialization;
 mod transaction;
 mod yubikey;

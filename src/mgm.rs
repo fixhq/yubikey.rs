@@ -531,7 +531,7 @@ impl Manager {
     /// applet since the last call, and a configuration write must not be sent
     /// to whatever happens to be selected.
     fn begin_transaction(&mut self) -> Result<Transaction<'_>> {
-        let txn = Transaction::new(&mut self.client.card)?;
+        let txn = self.client.card.transaction()?;
         txn.select_application(
             APPLET_ID,
             APPLET_NAME,
@@ -599,7 +599,7 @@ impl Manager {
 
     /// Return the inner [`YubiKey`]
     pub fn into_inner(mut self) -> Result<YubiKey> {
-        Transaction::new(&mut self.client.card)?.select_piv_application()?;
+        self.client.card.transaction()?.select_piv_application()?;
         Ok(self.client)
     }
 }

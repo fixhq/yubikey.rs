@@ -26,7 +26,7 @@ const CB_PIN_MAX: usize = 8;
 /// A value outside 6 to 8 bytes can never be correct, yet presenting it would
 /// still use up one of the remaining attempts, so it is refused here before
 /// anything is sent.
-fn check_pin_length(pin: &[u8]) -> Result<()> {
+pub(crate) fn check_pin_length(pin: &[u8]) -> Result<()> {
     if (CB_PIN_MIN..=CB_PIN_MAX).contains(&pin.len()) {
         Ok(())
     } else {
@@ -140,19 +140,80 @@ fn authenticate_request(input: &[u8], algorithm: AlgorithmId, decipher: bool) ->
     Ok(request)
 }
 
-/// Exclusive transaction with the YubiKey's PC/SC card.
-pub(crate) struct Transaction<'tx> {
-    inner: pcsc::Transaction<'tx>,
+/// A connection to a card.
+///
+/// Outside of this crate's own unit tests there is exactly one kind: a PC/SC
+/// card. The test build adds a scripted card (see [`replay`]) so that whole
+/// command exchanges can be checked without hardware.
+pub(crate) enum Connection {
+    /// A card reached through PC/SC.
+    Pcsc(pcsc::Card),
+
+    /// A scripted card that replays canned responses.
+    #[cfg(test)]
+    Replay(replay::Replay),
 }
 
-impl<'tx> Transaction<'tx> {
-    /// Create a new transaction with the given card.
-    pub fn new(card: &'tx mut pcsc::Card) -> Result<Self> {
+impl From<pcsc::Card> for Connection {
+    fn from(card: pcsc::Card) -> Self {
+        Self::Pcsc(card)
+    }
+}
+
+impl Connection {
+    /// Begin an exclusive transaction with the card.
+    pub(crate) fn transaction(&mut self) -> Result<Transaction<'_>> {
         Ok(Transaction {
-            inner: card.transaction()?,
+            inner: match self {
+                Self::Pcsc(card) => Channel::Pcsc(card.transaction()?),
+                #[cfg(test)]
+                Self::Replay(replay) => Channel::Replay(replay),
+            },
         })
     }
 
+    /// Reset the card and reconnect to it.
+    #[cfg(feature = "untested")]
+    pub(crate) fn reconnect(&mut self) -> Result<()> {
+        match self {
+            Self::Pcsc(card) => Ok(card.reconnect(
+                pcsc::ShareMode::Shared,
+                pcsc::Protocols::T1,
+                pcsc::Disposition::ResetCard,
+            )?),
+            #[cfg(test)]
+            Self::Replay(_) => Ok(()),
+        }
+    }
+
+    /// Disconnect from the card. On failure the connection is handed back.
+    pub(crate) fn disconnect(
+        self,
+        disposition: pcsc::Disposition,
+    ) -> core::result::Result<(), (Self, Error)> {
+        match self {
+            Self::Pcsc(card) => card
+                .disconnect(disposition)
+                .map_err(|(card, e)| (Self::Pcsc(card), e.into())),
+            #[cfg(test)]
+            Self::Replay(_) => Ok(()),
+        }
+    }
+}
+
+/// What a [`Transaction`] sends its commands through.
+enum Channel<'tx> {
+    Pcsc(pcsc::Transaction<'tx>),
+    #[cfg(test)]
+    Replay(&'tx replay::Replay),
+}
+
+/// Exclusive transaction with the YubiKey's PC/SC card.
+pub(crate) struct Transaction<'tx> {
+    inner: Channel<'tx>,
+}
+
+impl<'tx> Transaction<'tx> {
     /// Transmit a single serialized APDU to the card this transaction is open
     /// with and receive a response.
     ///
@@ -166,12 +227,18 @@ impl<'tx> Transaction<'tx> {
         // redacted `Apdu` header is already traced in `Apdu::transmit`.
         trace!(">>> {} byte APDU", send_buffer.len());
 
+        #[cfg(not(test))]
+        let Channel::Pcsc(inner) = &self.inner;
+
+        #[cfg(test)]
+        let inner = match &self.inner {
+            Channel::Pcsc(inner) => inner,
+            Channel::Replay(replay) => return Ok(replay.transmit(send_buffer)),
+        };
+
         let mut recv_buffer = vec![0u8; recv_len];
 
-        let len = self
-            .inner
-            .transmit(send_buffer, recv_buffer.as_mut())?
-            .len();
+        let len = inner.transmit(send_buffer, recv_buffer.as_mut())?.len();
 
         recv_buffer.truncate(len);
         Ok(recv_buffer)
@@ -638,6 +705,111 @@ impl<'tx> Transaction<'tx> {
 
         let data = response.data();
         DeviceInfo::parse(data)
+    }
+}
+
+/// A scripted card for unit tests.
+///
+/// A test lists the commands it expects the library to send, in order, with
+/// the response to give for each. Sending anything else, or anything more,
+/// fails the test on the spot, so a script also proves what was *not* sent
+/// (for example: no key was written after a failed check).
+#[cfg(test)]
+pub(crate) mod replay {
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    /// Status words appended to responses.
+    pub(crate) const OK: &str = "9000";
+
+    /// Computes a response from the command it is given.
+    type Responder = Box<dyn FnMut(&[u8]) -> Vec<u8>>;
+
+    enum Step {
+        /// This exact command gets this response.
+        Exact { command: Vec<u8>, response: Vec<u8> },
+        /// The response is computed from the command (for exchanges that
+        /// contain random data).
+        Computed(Responder),
+    }
+
+    /// Handle to the script. Clones share the same script, so a test can keep
+    /// one to check afterwards that every step was used.
+    #[derive(Clone, Default)]
+    pub(crate) struct Replay(Rc<RefCell<VecDeque<Step>>>);
+
+    /// Parses hex with optional spaces.
+    pub(crate) fn hex(text: &str) -> Vec<u8> {
+        let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        assert!(
+            digits.len().is_multiple_of(2),
+            "odd number of hex digits in {text:?}"
+        );
+
+        digits
+            .chunks(2)
+            .map(|pair| {
+                let pair = std::str::from_utf8(pair).expect("ascii");
+                u8::from_str_radix(pair, 16).unwrap_or_else(|_| panic!("bad hex in {text:?}"))
+            })
+            .collect()
+    }
+
+    fn show(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    impl Replay {
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        /// Expect `command` next and answer with `response` (both hex, the
+        /// response including its status words).
+        pub(crate) fn expect(self, command: &str, response: &str) -> Self {
+            self.0.borrow_mut().push_back(Step::Exact {
+                command: hex(command),
+                response: hex(response),
+            });
+            self
+        }
+
+        /// Answer the next command with whatever `respond` returns for it.
+        pub(crate) fn respond_with(self, respond: impl FnMut(&[u8]) -> Vec<u8> + 'static) -> Self {
+            self.0
+                .borrow_mut()
+                .push_back(Step::Computed(Box::new(respond)));
+            self
+        }
+
+        /// The card side of a transmit.
+        pub(crate) fn transmit(&self, command: &[u8]) -> Vec<u8> {
+            let step = self.0.borrow_mut().pop_front();
+
+            match step {
+                Some(Step::Exact {
+                    command: expected,
+                    response,
+                }) => {
+                    assert_eq!(
+                        show(command),
+                        show(&expected),
+                        "the library sent a different command than the script expects"
+                    );
+                    response
+                }
+                Some(Step::Computed(mut respond)) => respond(command),
+                None => panic!(
+                    "the library sent a command after the script ended: {}",
+                    show(command)
+                ),
+            }
+        }
+
+        /// Panics unless every scripted step was used.
+        pub(crate) fn assert_finished(&self) {
+            let left = self.0.borrow().len();
+            assert_eq!(left, 0, "{left} scripted command(s) were never sent");
+        }
     }
 }
 
