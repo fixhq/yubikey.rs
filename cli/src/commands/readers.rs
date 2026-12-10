@@ -7,7 +7,7 @@ use std::{
     process::exit,
 };
 use termcolor::{ColorSpec, StandardStreamLock, WriteColor};
-use yubikey::{Context, Serial};
+use yubikey::Context;
 
 /// The `readers` subcommand
 #[derive(Debug, Parser)]
@@ -27,22 +27,24 @@ impl ReadersCmd {
         });
 
         if readers_iter.len() == 0 {
-            status_err!("no YubiKeys detected!");
+            status_err!("no readers detected!");
             exit(1);
         }
 
         let mut s = STDOUT.lock();
         s.reset().unwrap();
 
+        // Every reader is listed. One that cannot be used says why (no
+        // YubiKey in it, in use by another program, unsupported firmware)
+        // instead of being left out.
         for (i, reader) in readers_iter.enumerate() {
             let name = reader.name();
-            let yubikey = match reader.open() {
-                Ok(yk) => yk,
-                Err(_) => continue,
+            let detail = match reader.open() {
+                Ok(yubikey) => format!("serial: {}", yubikey.serial()),
+                Err(e) => format!("not usable: {e}"),
             };
 
-            let serial = yubikey.serial();
-            self.print_reader(&mut s, i + 1, &name, serial).unwrap();
+            self.print_reader(&mut s, i + 1, &name, &detail).unwrap();
         }
     }
 
@@ -52,12 +54,12 @@ impl ReadersCmd {
         stream: &mut StandardStreamLock<'_>,
         index: usize,
         name: &str,
-        serial: Serial,
+        detail: &str,
     ) -> io::Result<()> {
         stream.set_color(ColorSpec::new().set_bold(true))?;
         write!(stream, "{:>3}:", index)?;
         stream.reset()?;
-        writeln!(stream, " {} (serial: {})", name, serial)?;
+        writeln!(stream, " {} ({})", name, detail)?;
         stream.flush()?;
         Ok(())
     }

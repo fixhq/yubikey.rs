@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MSRV is now 1.100.
 - 2024 edition upgrade.
 
+### Fixed
+
+- `yubikey version` and `yubikey readers` no longer open a YubiKey first, so `version` works with no key attached and `readers` works with several.
+- `yubikey readers` lists every reader and says why one cannot be used, instead of leaving it out.
+- `yubikey status` prints an error line for a slot it cannot read.
+
 ## 0.7.0 (2022-11-14)
 
 ### Changed

@@ -33,7 +33,9 @@ impl YubiKeyCli {
             env_logger::builder().format_timestamp(None).init();
         }
 
-        self.command.run(self.yubikey_init())
+        // Only commands that talk to a YubiKey open one. `version` works with
+        // nothing attached, and `readers` works with several keys attached.
+        self.command.run(|| self.yubikey_init())
     }
 
     /// Initialize the YubiKey client driver
@@ -68,12 +70,15 @@ pub enum Commands {
 }
 
 impl Commands {
-    /// Run the given command
-    pub fn run(&self, yubikey: YubiKey) {
+    /// Run the given command.
+    ///
+    /// `open` connects to the YubiKey to act on. It is called only by
+    /// commands that need a device.
+    pub fn run(&self, open: impl FnOnce() -> YubiKey) {
         match self {
             Commands::Version(version) => version.run(),
             Commands::Readers(list) => list.run(),
-            Commands::Status(status) => status.run(yubikey),
+            Commands::Status(status) => status.run(open()),
         }
     }
 }
@@ -86,5 +91,43 @@ impl VersionOpts {
     /// Display version information
     pub fn run(&self) {
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Commands, YubiKeyCli};
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> YubiKeyCli {
+        YubiKeyCli::try_parse_from(args).expect("valid arguments")
+    }
+
+    /// `version` must work with no YubiKey attached.
+    #[test]
+    fn version_does_not_open_a_yubikey() {
+        let cli = parse(&["yubikey", "version"]);
+        assert!(matches!(cli.command, Commands::Version(_)));
+
+        cli.command
+            .run(|| panic!("`version` must not open a YubiKey"));
+    }
+
+    #[test]
+    fn subcommands_and_serial_are_parsed() {
+        assert!(matches!(
+            parse(&["yubikey", "readers"]).command,
+            Commands::Readers(_)
+        ));
+
+        let cli = parse(&["yubikey", "--serial", "12345678", "status"]);
+        assert!(matches!(cli.command, Commands::Status(_)));
+        assert_eq!(cli.serial.map(u32::from), Some(12345678));
+    }
+
+    #[test]
+    fn a_subcommand_is_required() {
+        assert!(YubiKeyCli::try_parse_from(["yubikey"]).is_err());
+        assert!(YubiKeyCli::try_parse_from(["yubikey", "--serial", "abc", "status"]).is_err());
     }
 }
