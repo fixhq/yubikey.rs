@@ -101,9 +101,6 @@ const RSA_MAX_BITS: usize = 4096;
 pub const OID_X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
 
 #[cfg(feature = "untested")]
-const KEYDATA_LEN: usize = 1024;
-
-#[cfg(feature = "untested")]
 const KEYDATA_RSA_EXP: u64 = 65537;
 
 /// Slot identifiers.
@@ -722,6 +719,80 @@ pub fn generate(
     read_public_key(algorithm, value, true)
 }
 
+/// A big-endian integer without its leading zero bytes.
+#[cfg(feature = "untested")]
+fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
+    let zeros = bytes.iter().take_while(|&&b| b == 0).count();
+    &bytes[zeros..]
+}
+
+/// Serializes key components for the import command: one TLV per component,
+/// each left-padded with zeros to the component size of `algorithm`, followed
+/// by the PIN and touch policies when they are not the defaults.
+///
+/// The buffer is sized from the algorithm, so the largest key (RSA 4096, five
+/// 256-byte components) fits. Leading zero bytes on a component, as DER
+/// integer encodings add, are ignored. A component that is still longer than
+/// the algorithm allows is refused with [`Error::SizeError`].
+#[cfg(feature = "untested")]
+fn key_import_data(
+    algorithm: AlgorithmId,
+    params: &[&[u8]],
+    pin_policy: PinPolicy,
+    touch_policy: TouchPolicy,
+) -> Result<Buffer> {
+    let elem_len = algorithm.get_elem_len();
+    let param_tag = algorithm.get_param_tag();
+
+    // Every component with its header, plus up to three bytes per policy.
+    let capacity = params.len() * (1 + get_length_size(elem_len) + elem_len) + 6;
+    let mut key_data = Buffer::new(vec![0u8; capacity]);
+    let mut offset = 0;
+
+    for (i, param) in params.iter().enumerate() {
+        let param = strip_leading_zeros(param);
+
+        if param.len() > elem_len {
+            return Err(Error::SizeError);
+        }
+
+        let tag = u8::try_from(i)
+            .ok()
+            .and_then(|i| param_tag.checked_add(i))
+            .ok_or(Error::SizeError)?;
+
+        offset += Tlv::write_as(&mut key_data[offset..], tag, elem_len, |buf| {
+            let padding = elem_len - param.len();
+            buf[..padding].fill(0);
+            buf[padding..].copy_from_slice(param);
+            Ok(())
+        })?;
+    }
+
+    offset += pin_policy.write(&mut key_data[offset..])?;
+    offset += touch_policy.write(&mut key_data[offset..])?;
+
+    // Only unwritten zero bytes are cut off here.
+    key_data.truncate(offset);
+    Ok(key_data)
+}
+
+/// Checks that the primes of an RSA key have the size `algorithm` says.
+///
+/// Each prime of an n-bit key is n/2 bits. Smaller primes would be padded
+/// with zeros and imported as a key of a different size than the slot
+/// reports, so a mismatch is refused with [`Error::SizeError`].
+#[cfg(feature = "untested")]
+fn check_rsa_prime_sizes(algorithm: AlgorithmId, p: &[u8], q: &[u8]) -> Result<()> {
+    let prime_len = algorithm.get_elem_len();
+
+    if strip_leading_zeros(p).len() != prime_len || strip_leading_zeros(q).len() != prime_len {
+        return Err(Error::SizeError);
+    }
+
+    Ok(())
+}
+
 #[cfg(feature = "untested")]
 fn write_key(
     yubikey: &mut YubiKey,
@@ -734,45 +805,14 @@ fn write_key(
 ) -> Result<()> {
     slot.ensure_key_slot()?;
 
-    let mut key_data = Buffer::new(vec![0u8; KEYDATA_LEN]);
     let templ = [0, Ins::ImportKey.code(), algorithm.into(), slot.into()];
-    let mut offset = 0;
-
-    let elem_len = algorithm.get_elem_len();
-    let param_tag = algorithm.get_param_tag();
-
-    for (i, param) in params.into_iter().enumerate() {
-        // Each key component is left-zero-padded to `elem_len`. Reject any
-        // over-length component up front: otherwise `elem_len - param.len()`
-        // underflows and panics (in release, on the out-of-range slice below).
-        if param.len() > elem_len {
-            return Err(Error::SizeError);
-        }
-        offset += Tlv::write_as(
-            &mut key_data[offset..],
-            param_tag + (i as u8),
-            elem_len,
-            |buf| {
-                let padding = elem_len - param.len();
-                for b in &mut buf[..padding] {
-                    *b = 0;
-                }
-                buf[padding..].copy_from_slice(param);
-                Ok(())
-            },
-        )?;
-    }
-
-    offset += pin_policy.write(&mut key_data[offset..])?;
-    offset += touch_policy.write(&mut key_data[offset..])?;
+    let key_data = key_import_data(algorithm, &params, pin_policy, touch_policy)?;
 
     let txn = yubikey.begin_transaction()?;
 
     check_existing_key(slot, existing_key, || txn.get_metadata(slot))?;
 
-    let status_words = txn
-        .transfer_data(&templ, &key_data[..offset], 256)?
-        .status_words();
+    let status_words = txn.transfer_data(&templ, &key_data, 256)?.status_words();
 
     match status_words {
         StatusWords::Success => Ok(()),
@@ -850,10 +890,6 @@ impl RsaKeyData {
             qinv: Zeroizing::new(Vec::from(qinv.to_be_bytes())),
         })
     }
-
-    fn total_len(&self) -> usize {
-        self.p.len() + self.q.len() + self.dp.len() + self.dq.len() + self.qinv.len()
-    }
 }
 
 /// Imports a private RSA encryption or signing key into the YubiKey.
@@ -877,9 +913,7 @@ pub fn import_rsa_key(
         _ => return Err(Error::AlgorithmError),
     }
 
-    if key_data.total_len() > KEYDATA_LEN {
-        return Err(Error::SizeError);
-    }
+    check_rsa_prime_sizes(algorithm, &key_data.p, &key_data.q)?;
 
     let params = vec![
         key_data.p.as_slice(),
@@ -923,10 +957,6 @@ pub fn import_ecc_key(
         _ => return Err(Error::AlgorithmError),
     }
 
-    if key_data.len() > KEYDATA_LEN {
-        return Err(Error::SizeError);
-    }
-
     let params = vec![key_data];
 
     write_key(
@@ -961,10 +991,6 @@ pub fn import_cv_key(
     match algorithm {
         AlgorithmId::Ed25519 | AlgorithmId::X25519 => (),
         _ => return Err(Error::AlgorithmError),
-    }
-
-    if key_data.len() > KEYDATA_LEN {
-        return Err(Error::SizeError);
     }
 
     let params = vec![key_data];
@@ -1483,6 +1509,129 @@ mod tests {
     use std::{cell::Cell, collections::HashSet};
 
     const SLOT: SlotId = SlotId::Signature;
+
+    /// RSA 4096 has five 256-byte components, which used to overflow a fixed
+    /// 1024-byte buffer.
+    #[cfg(feature = "untested")]
+    #[test]
+    fn rsa_4096_key_fits_the_import_buffer() {
+        use super::{PinPolicy, TouchPolicy, key_import_data};
+
+        let component = [0x80u8; 256];
+        let data = key_import_data(
+            AlgorithmId::Rsa4096,
+            &[&component[..]; 5],
+            PinPolicy::Default,
+            TouchPolicy::Default,
+        )
+        .expect("five 256-byte components fit");
+
+        // Each component: tag, 82 01 00, 256 bytes.
+        assert_eq!(data.len(), 5 * (1 + 3 + 256));
+        for (i, tag) in (0x01u8..=0x05).enumerate() {
+            let start = i * 260;
+            assert_eq!(&data[start..start + 4], &[tag, 0x82, 0x01, 0x00]);
+            assert_eq!(&data[start + 4..start + 260], &component);
+        }
+    }
+
+    #[cfg(feature = "untested")]
+    #[test]
+    fn import_components_are_padded_and_policies_appended() {
+        use super::{PinPolicy, TouchPolicy, key_import_data};
+
+        // A 31-byte P-256 scalar is left-padded to 32 bytes.
+        let short = [0x11u8; 31];
+        let data = key_import_data(
+            AlgorithmId::EccP256,
+            &[&short],
+            PinPolicy::Once,
+            TouchPolicy::Always,
+        )
+        .expect("fits");
+
+        let mut expected = vec![0x06, 0x20, 0x00];
+        expected.extend_from_slice(&short);
+        expected.extend_from_slice(&[0xaa, 0x01, 0x02, 0xab, 0x01, 0x02]);
+        assert_eq!(data.to_vec(), expected);
+    }
+
+    /// A leading zero byte, as a DER integer carries, does not make a
+    /// component too long.
+    #[cfg(feature = "untested")]
+    #[test]
+    fn leading_zeros_on_import_components_are_ignored() {
+        use super::{PinPolicy, TouchPolicy, key_import_data};
+
+        let mut with_zero = vec![0x00];
+        with_zero.extend_from_slice(&[0x22u8; 32]);
+
+        let data = key_import_data(
+            AlgorithmId::EccP256,
+            &[&with_zero],
+            PinPolicy::Default,
+            TouchPolicy::Default,
+        )
+        .expect("fits once the zero is dropped");
+
+        let mut expected = vec![0x06, 0x20];
+        expected.extend_from_slice(&[0x22u8; 32]);
+        assert_eq!(data.to_vec(), expected);
+    }
+
+    #[cfg(feature = "untested")]
+    #[test]
+    fn oversized_import_component_is_refused() {
+        use super::{PinPolicy, TouchPolicy, key_import_data};
+
+        let too_long = [0x33u8; 33];
+        assert_eq!(
+            key_import_data(
+                AlgorithmId::EccP256,
+                &[&too_long],
+                PinPolicy::Default,
+                TouchPolicy::Default,
+            )
+            .err(),
+            Some(Error::SizeError)
+        );
+    }
+
+    /// A 2048-bit key's primes must not be imported as an "RSA 4096" key.
+    #[cfg(feature = "untested")]
+    #[test]
+    fn rsa_primes_must_match_the_algorithm() {
+        use super::check_rsa_prime_sizes;
+
+        let prime_1024 = [0xc3u8; 128];
+        let prime_2048 = [0xc3u8; 256];
+
+        assert_eq!(
+            check_rsa_prime_sizes(AlgorithmId::Rsa2048, &prime_1024, &prime_1024),
+            Ok(())
+        );
+        assert_eq!(
+            check_rsa_prime_sizes(AlgorithmId::Rsa4096, &prime_2048, &prime_2048),
+            Ok(())
+        );
+
+        assert_eq!(
+            check_rsa_prime_sizes(AlgorithmId::Rsa4096, &prime_1024, &prime_1024),
+            Err(Error::SizeError)
+        );
+        assert_eq!(
+            check_rsa_prime_sizes(AlgorithmId::Rsa2048, &prime_2048, &prime_1024),
+            Err(Error::SizeError)
+        );
+
+        // Leading zeros do not count toward the size.
+        let mut padded = vec![0x00; 8];
+        padded.extend_from_slice(&prime_1024);
+        assert_eq!(
+            check_rsa_prime_sizes(AlgorithmId::Rsa2048, &padded, &prime_1024),
+            Ok(())
+        );
+    }
 
     /// PIN metadata as the device returns it: algorithm `ff`, "is default"
     /// flag, then total and remaining attempts.

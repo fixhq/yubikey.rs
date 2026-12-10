@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependencies Upgraded 2026-12-09: `rsa 0.10.0` (final release) and `ecdsa 0.17.1` (`0.17.0` was yanked); all requirements now name full versions
 - MSRV is now 1.100
 - 2024 edition upgrade
+- Fix: RSA 4096 keys can be imported; the import buffer was fixed at 1024 bytes, less than the key's five 256-byte components. Leading zero bytes on key components are ignored instead of making them "too long", and `piv::import_rsa_key` refuses primes whose size does not match the algorithm
 - Fix: `YubiKey::set_pin_last_changed` writes the 4-byte timestamp that `YubiKey::config` reads; it wrote 8 bytes, which were then rejected as an invalid size. It is now a method (`yubikey.set_pin_last_changed()`), creates the admin data if none exists, and refuses a time that does not fit in four bytes
 - Fix: `YubiKey::fetch_object` and `YubiKey::save_object` return `Error::InvalidObject` for an object ID that is not a PIV object ID, instead of sending the device a request with no object ID in it
 - `piv::decrypt_data` is replaced by two functions named for what they return: `piv::rsa_decrypt_raw` (the RSA block with its padding still on) and `piv::key_agreement` (the raw Diffie-Hellman shared secret). Each refuses the other's algorithms, and the documentation spells out what the caller must do with the result
