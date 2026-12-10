@@ -1062,6 +1062,19 @@ pub struct SlotMetadata {
     pub retries: Option<Retries>,
 }
 
+impl SlotMetadata {
+    /// Attempts remaining for a PIN or PUK slot.
+    ///
+    /// Returns [`Error::InvalidObject`] if the metadata carries no attempt
+    /// counters, which means it does not describe a PIN or PUK.
+    pub(crate) fn remaining_retries(&self) -> Result<u8> {
+        self.retries
+            .as_ref()
+            .map(|retries| retries.remaining_count)
+            .ok_or(Error::InvalidObject)
+    }
+}
+
 impl TryFrom<Buffer> for SlotMetadata {
     type Error = Error;
 
@@ -1181,10 +1194,10 @@ impl TryFrom<Buffer> for SlotMetadata {
     }
 }
 
-/// The number of retries used and remaining.
+/// Attempt counters of a PIN or PUK.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Retries {
-    /// TODO
+    /// Total number of attempts allowed
     pub retry_count: u8,
     /// Remaining attempts
     pub remaining_count: u8,
@@ -1399,13 +1412,49 @@ impl From<SlotAlgorithmId> for u8 {
 #[cfg(test)]
 mod tests {
     use super::{
-        AlgorithmId, ExistingKey, ManagementSlotId, SLOTS, SlotAlgorithmId, SlotId, SlotMetadata,
-        check_existing_key,
+        AlgorithmId, ExistingKey, ManagementSlotId, Retries, SLOTS, SlotAlgorithmId, SlotId,
+        SlotMetadata, check_existing_key,
     };
-    use crate::{Error, MgmAlgorithmId, Result};
+    use crate::{Buffer, Error, MgmAlgorithmId, Result};
     use std::{cell::Cell, collections::HashSet};
 
     const SLOT: SlotId = SlotId::Signature;
+
+    /// PIN metadata as the device returns it: algorithm `ff`, "is default"
+    /// flag, then total and remaining attempts.
+    #[test]
+    fn pin_metadata_gives_remaining_attempts() {
+        let raw = Buffer::new(vec![
+            0x01, 0x01, 0xff, 0x05, 0x01, 0x01, 0x06, 0x02, 0x03, 0x02,
+        ]);
+        let metadata = SlotMetadata::try_from(raw).expect("well-formed PIN metadata");
+
+        assert_eq!(metadata.algorithm, SlotAlgorithmId::PinPuk);
+        assert_eq!(metadata.default, Some(true));
+        assert_eq!(
+            metadata.retries,
+            Some(Retries {
+                retry_count: 3,
+                remaining_count: 2,
+            })
+        );
+        assert_eq!(metadata.remaining_retries(), Ok(2));
+    }
+
+    #[test]
+    fn blocked_pin_has_zero_remaining_attempts() {
+        let raw = Buffer::new(vec![0x01, 0x01, 0xff, 0x06, 0x02, 0x03, 0x00]);
+        let metadata = SlotMetadata::try_from(raw).expect("well-formed PIN metadata");
+
+        assert_eq!(metadata.remaining_retries(), Ok(0));
+    }
+
+    /// Metadata of a key slot has no attempt counters.
+    #[test]
+    fn key_metadata_has_no_attempt_counters() {
+        let metadata = occupied().expect("metadata");
+        assert_eq!(metadata.remaining_retries(), Err(Error::InvalidObject));
+    }
 
     fn occupied() -> Result<SlotMetadata> {
         Ok(SlotMetadata {

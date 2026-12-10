@@ -512,21 +512,16 @@ impl YubiKey {
         txn.verify_pin(pin)
     }
 
-    /// Get the number of PIN retries.
+    /// Get the number of PIN attempts remaining before the PIN is blocked.
+    ///
+    /// The count is read from the PIN's metadata, so the session is left as it
+    /// was: PIN verification and management key authentication are kept, and
+    /// no PIN attempt is used.
     pub fn get_pin_retries(&mut self) -> Result<u8> {
         let txn = self.begin_transaction()?;
 
-        // Force a re-select to unverify, because once verified the spec dictates that
-        // subsequent verify calls will return a "verification not needed" instead of
-        // the number of tries left...
-        txn.select_piv_application()?;
-
-        // WRONG_PIN is expected on successful query.
-        match txn.verify_pin(&[]) {
-            Ok(()) => Ok(0), // TODO(tarcieri): verify this matches `yubico-piv-tool`
-            Err(Error::WrongPin { tries }) => Ok(tries),
-            Err(e) => Err(e),
-        }
+        txn.get_metadata(piv::SlotId::Management(piv::ManagementSlotId::Pin))?
+            .remaining_retries()
     }
 
     /// Set the number of PIN retries.
