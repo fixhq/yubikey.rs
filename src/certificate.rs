@@ -61,6 +61,11 @@ pub enum CertInfo {
     Uncompressed,
 
     /// The certificate is gzip-compressed.
+    ///
+    /// Not supported. Writing with this value is refused with
+    /// [`Error::NotSupported`] rather than storing uncompressed data labeled as
+    /// compressed, and reading a certificate another tool stored compressed
+    /// returns the same error.
     Gzip,
 }
 
@@ -139,7 +144,9 @@ impl Certificate {
         Self::from_bytes(buf)
     }
 
-    /// Write this certificate into the YubiKey in the given slot
+    /// Write this certificate into the YubiKey in the given slot.
+    ///
+    /// `certinfo` must be [`CertInfo::Uncompressed`]; see [`CertInfo::Gzip`].
     pub fn write(&self, yubikey: &mut YubiKey, slot: SlotId, certinfo: CertInfo) -> Result<()> {
         let txn = yubikey.begin_transaction()?;
         let data = self.cert.to_der().map_err(|_| Error::InvalidObject)?;
@@ -230,10 +237,19 @@ pub(crate) fn read_certificate(txn: &Transaction<'_>, slot: SlotId) -> Result<Bu
         }
     };
 
-    // TODO(str4d): Check the rest of the buffer (TAG_CERT_COMPRESS and TAG_CERT_LRC)
     // `fetch_object` can return an empty buffer (e.g. a zero-length `0x53` TLV);
     // use `first()` so an empty object does not panic on indexing.
     if buf.first() == Some(&TAG_CERT) {
+        // Say why a compressed certificate cannot be read, instead of letting
+        // it fail later as an unparsable certificate.
+        if compression_marker(&buf) == CertInfo::Gzip {
+            error!(
+                "certificate in slot {} is gzip-compressed, which is not supported",
+                slot
+            );
+            return Err(Error::NotSupported);
+        }
+
         Tlv::parse_single(buf, TAG_CERT).or_else(|_| {
             // TODO(tarcieri): is this really ok?
             Ok(Zeroizing::new(vec![]))
@@ -241,6 +257,51 @@ pub(crate) fn read_certificate(txn: &Transaction<'_>, slot: SlotId) -> Result<Bu
     } else {
         Ok(buf)
     }
+}
+
+/// Reads the compression marker that follows the certificate in a certificate
+/// data object.
+///
+/// A missing or unreadable marker counts as uncompressed. That is safe: the
+/// marker only decides which error a compressed certificate gets, because
+/// compressed bytes never parse as a certificate.
+fn compression_marker(object: &[u8]) -> CertInfo {
+    let Ok((mut rest, _certificate)) = Tlv::parse(object) else {
+        return CertInfo::Uncompressed;
+    };
+
+    while let Ok((next, tlv)) = Tlv::parse(rest) {
+        if tlv.tag == TAG_CERT_COMPRESS {
+            return tlv
+                .value
+                .first()
+                .and_then(|&value| CertInfo::try_from(value).ok())
+                .unwrap_or(CertInfo::Uncompressed);
+        }
+
+        rest = next;
+    }
+
+    CertInfo::Uncompressed
+}
+
+/// Builds the contents of a certificate data object: the certificate, the
+/// compression marker and the (empty) error detection code.
+fn certificate_object(der: &[u8], certinfo: CertInfo) -> Result<Vec<u8>> {
+    // The certificate is stored as given, so labeling it as compressed would
+    // leave an object other tools cannot read.
+    if certinfo == CertInfo::Gzip {
+        return Err(Error::NotSupported);
+    }
+
+    let mut buf = vec![0u8; CB_OBJ_MAX];
+    let mut offset = Tlv::write(&mut buf, TAG_CERT, der)?;
+
+    offset += Tlv::write(&mut buf[offset..], TAG_CERT_COMPRESS, &[certinfo.into()])?;
+    offset += Tlv::write(&mut buf[offset..], TAG_CERT_LRC, &[])?;
+
+    buf.truncate(offset);
+    Ok(buf)
 }
 
 /// Write certificate
@@ -253,14 +314,7 @@ pub(crate) fn write_certificate(
     let object_id = slot.object_id()?;
 
     if let Some(data) = data {
-        let mut buf = [0u8; CB_OBJ_MAX];
-        let mut offset = Tlv::write(&mut buf, TAG_CERT, data)?;
-
-        // write compression info and LRC trailer
-        offset += Tlv::write(&mut buf[offset..], TAG_CERT_COMPRESS, &[certinfo.into()])?;
-        offset += Tlv::write(&mut buf[offset..], TAG_CERT_LRC, &[])?;
-
-        txn.save_object(object_id, &buf[..offset])
+        txn.save_object(object_id, &certificate_object(data, certinfo)?)
     } else {
         txn.save_object(object_id, &[])
     }
@@ -552,9 +606,67 @@ pub mod yubikey_signer {
 
 #[cfg(test)]
 mod tests {
-    use super::yubikey_signer::{KeyType, verify_device_signature};
+    use super::{
+        CertInfo, certificate_object, compression_marker,
+        yubikey_signer::{KeyType, verify_device_signature},
+    };
+    use crate::{Error, consts::CB_OBJ_MAX};
     use sha2::{Digest, Sha256, Sha384, Sha512};
     use signature::Signer;
+
+    const DER: [u8; 3] = [0xaa, 0xbb, 0xcc];
+
+    #[test]
+    fn uncompressed_certificate_object_layout() {
+        assert_eq!(
+            certificate_object(&DER, CertInfo::Uncompressed),
+            Ok(vec![
+                0x70, 0x03, 0xaa, 0xbb, 0xcc, 0x71, 0x01, 0x00, 0xfe, 0x00
+            ])
+        );
+    }
+
+    /// Storing plain bytes under a "compressed" label is refused.
+    #[test]
+    fn gzip_is_refused_on_write() {
+        assert_eq!(
+            certificate_object(&DER, CertInfo::Gzip),
+            Err(Error::NotSupported)
+        );
+    }
+
+    #[test]
+    fn oversized_certificate_is_refused() {
+        assert_eq!(
+            certificate_object(&vec![0; CB_OBJ_MAX], CertInfo::Uncompressed),
+            Err(Error::SizeError)
+        );
+    }
+
+    #[test]
+    fn compression_marker_is_read_from_the_object() {
+        let written = certificate_object(&DER, CertInfo::Uncompressed).expect("object");
+        assert_eq!(compression_marker(&written), CertInfo::Uncompressed);
+
+        // As another tool would store a gzip-compressed certificate.
+        let gzip = [0x70, 0x03, 0x1f, 0x8b, 0x08, 0x71, 0x01, 0x01, 0xfe, 0x00];
+        assert_eq!(compression_marker(&gzip), CertInfo::Gzip);
+    }
+
+    #[test]
+    fn missing_or_damaged_marker_counts_as_uncompressed() {
+        // Certificate only.
+        assert_eq!(
+            compression_marker(&[0x70, 0x03, 0xaa, 0xbb, 0xcc]),
+            CertInfo::Uncompressed
+        );
+        // Marker with no value, an unknown value, and a truncated trailer.
+        for trailer in [&[0x71, 0x00][..], &[0x71, 0x01, 0x7f], &[0x71]] {
+            let mut object = vec![0x70, 0x03, 0xaa, 0xbb, 0xcc];
+            object.extend_from_slice(trailer);
+            assert_eq!(compression_marker(&object), CertInfo::Uncompressed);
+        }
+    }
 
     const MESSAGE: &[u8] = b"to-be-signed certificate bytes";
 

@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependencies Upgraded 2026-12-09: `rsa 0.10.0` (final release) and `ecdsa 0.17.1` (`0.17.0` was yanked); all requirements now name full versions
 - MSRV is now 1.100
 - 2024 edition upgrade
+- Fix: `Certificate::write` with `CertInfo::Gzip` returns `Error::NotSupported` instead of storing an uncompressed certificate labeled as compressed. Reading a certificate that another tool stored gzip-compressed also returns `Error::NotSupported`, where it used to fail as an invalid object
 - Fix: `YubiKey::set_pin_retries` returns `Error::RangeError` for a count of zero instead of reporting success without doing anything, and its documentation now says that the device resets the PIN and PUK to factory defaults
 - Fix: A PIN or PUK that is not 6 to 8 bytes is refused with `Error::SizeError` before it is sent, so it cannot use up an attempt. This applies to `YubiKey::verify_pin`, `change_pin`, `change_puk` and `unblock_pin`. An empty PIN passed to `verify_pin` no longer acts as a retries query
 - Fix: `certificate::yubikey_signer::Signer` verifies every signature the device returns against the public key it was created with, and fails if they do not match. `Certificate::generate_self_signed` therefore no longer writes a certificate that can never verify when the public key does not belong to the slot. `KeyType::VerifyingKey` must now implement `signature::Verifier`
