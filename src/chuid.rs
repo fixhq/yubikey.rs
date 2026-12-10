@@ -85,24 +85,34 @@ impl ChuId {
 
     /// Return FASC-N component of CHUID
     pub fn fascn(&self) -> [u8; Self::FASCN_SIZE] {
-        self.0[CHUID_FASCN_OFFS..(CHUID_FASCN_OFFS + Self::FASCN_SIZE)]
-            .try_into()
-            .expect("should be FASCN_SIZE")
+        self.field(CHUID_FASCN_OFFS)
     }
 
     /// Return Card UUID/GUID component of CHUID
     pub fn uuid(&self) -> Uuid {
-        Uuid::from_slice(&self.0[CHUID_GUID_OFFS..(CHUID_GUID_OFFS + 16)])
-            .expect("should be UUID-sized")
+        Uuid::from_bytes(self.field(CHUID_GUID_OFFS))
     }
 
     /// Return expiration date component of CHUID.
     ///
     /// These are the eight bytes as stored: the date in ASCII, `YYYYMMDD`.
     pub fn expiration(&self) -> [u8; Self::EXPIRATION_SIZE] {
-        self.0[CHUID_EXPIRATION_OFFS..(CHUID_EXPIRATION_OFFS + Self::EXPIRATION_SIZE)]
-            .try_into()
-            .expect("should be EXPIRATION_SIZE")
+        self.field(CHUID_EXPIRATION_OFFS)
+    }
+
+    /// Copies the `N` bytes that start at `offset`.
+    ///
+    /// Written so that it cannot panic: the offsets are constants inside the
+    /// CHUID, which the tests check, and bytes are paired up rather than
+    /// indexed.
+    fn field<const N: usize>(&self, offset: usize) -> [u8; N] {
+        let mut field = [0u8; N];
+
+        for (to, from) in field.iter_mut().zip(self.0.iter().skip(offset)) {
+            *to = *from;
+        }
+
+        field
     }
 
     /// Get Cardholder Unique Identifier (CHUID)
@@ -138,5 +148,37 @@ impl AsRef<[u8]> for ChuId {
 impl Display for ChuId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&hex::upper::encode_string(self.as_ref()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChuId;
+
+    /// A CHUID in which every byte holds its own position.
+    fn chuid() -> ChuId {
+        ChuId(core::array::from_fn(|i| i as u8))
+    }
+
+    #[test]
+    fn fields_come_from_their_positions() {
+        let chuid = chuid();
+
+        let fascn: Vec<u8> = (2..27).collect();
+        assert_eq!(chuid.fascn().to_vec(), fascn);
+
+        let guid: Vec<u8> = (29..45).collect();
+        assert_eq!(chuid.uuid().as_bytes().to_vec(), guid);
+
+        let expiration: Vec<u8> = (47..55).collect();
+        assert_eq!(chuid.expiration().to_vec(), expiration);
+    }
+
+    #[test]
+    fn display_is_the_whole_chuid_in_hex() {
+        let text = chuid().to_string();
+        assert_eq!(text.len(), 2 * ChuId::BYTE_SIZE);
+        assert!(text.starts_with("000102"));
+        assert!(text.ends_with("393A"));
     }
 }

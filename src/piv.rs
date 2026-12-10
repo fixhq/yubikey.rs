@@ -863,12 +863,7 @@ impl RsaKeyData {
         // `retrieve()` returns an owned `BoxedUint`; hold it in `Zeroizing` so it
         // is wiped once serialized. `dp`/`dq` are borrowed from `private_key`,
         // which wipes them itself.
-        let qinv = Zeroizing::new(
-            private_key
-                .qinv()
-                .expect("invariant violation: precompute should fill the field")
-                .retrieve(),
-        );
+        let qinv = Zeroizing::new(private_key.qinv().ok_or(Error::AlgorithmError)?.retrieve());
 
         // `Vec::from(Box<[u8]>)` reuses the `to_be_bytes()` allocation instead of
         // copying (unlike `.to_vec()`), so no unwiped byte copy is left behind.
@@ -876,16 +871,10 @@ impl RsaKeyData {
             p: Zeroizing::new(Vec::from(p.to_be_bytes())),
             q: Zeroizing::new(Vec::from(q.to_be_bytes())),
             dp: Zeroizing::new(Vec::from(
-                private_key
-                    .dp()
-                    .expect("invariant violation: precompute should fill the field")
-                    .to_be_bytes(),
+                private_key.dp().ok_or(Error::AlgorithmError)?.to_be_bytes(),
             )),
             dq: Zeroizing::new(Vec::from(
-                private_key
-                    .dq()
-                    .expect("invariant violation: precompute should fill the field")
-                    .to_be_bytes(),
+                private_key.dq().ok_or(Error::AlgorithmError)?.to_be_bytes(),
             )),
             qinv: Zeroizing::new(Vec::from(qinv.to_be_bytes())),
         })

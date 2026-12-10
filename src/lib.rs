@@ -4,8 +4,22 @@
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 // Workspace-wide lints (including `forbid(unsafe_code)`) are set in the root
-// Cargo.toml under `[workspace.lints]`; these two apply to the library only.
-#![warn(clippy::mod_module_files, clippy::unwrap_used)]
+// Cargo.toml under `[workspace.lints]`; the ones here apply to the library only.
+#![warn(clippy::mod_module_files)]
+// Library code handles data from a device and must return an error, never
+// panic. These lints are denied for the library itself; its unit tests may
+// use `unwrap`, `expect` and friends freely, hence `not(test)`.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
 
 // Adapted from yubico-piv-tool:
 // <https://github.com/Yubico/yubico-piv-tool/>
