@@ -182,6 +182,21 @@ impl Display for Version {
     }
 }
 
+/// Encodes `time` the way the "PIN last changed" admin item stores it: seconds
+/// since the Unix epoch as four little-endian bytes.
+///
+/// Four bytes is the size `Config` reads back and the size yubico-piv-tool
+/// writes. A time before 1970 or after the year 2106 does not fit and is an
+/// error rather than a wrapped value.
+#[cfg(feature = "untested")]
+fn pin_timestamp(time: SystemTime) -> Result<[u8; 4]> {
+    let seconds = time.duration_since(UNIX_EPOCH)?.as_secs();
+
+    u32::try_from(seconds)
+        .map(u32::to_le_bytes)
+        .map_err(|_| Error::RangeError)
+}
+
 /// Checks the attempt counts for [`YubiKey::set_pin_retries`].
 ///
 /// Zero attempts would leave a PIN or PUK that is blocked from the start.
@@ -598,18 +613,20 @@ impl YubiKey {
         txn.change_ref(ChangeRefAction::ChangePin, current_pin, new_pin)
     }
 
-    /// Set PIN last changed.
+    /// Record the current time as the moment the PIN was last changed.
+    ///
+    /// The time is stored in the device's admin data and reported by
+    /// [`YubiKey::config`] as `pin_last_changed`. Writing admin data requires
+    /// the management key to be authenticated, which is why
+    /// [`YubiKey::change_pin`] does not do this by itself.
     #[cfg(feature = "untested")]
-    pub fn set_pin_last_changed(yubikey: &mut YubiKey) -> Result<()> {
-        let txn = yubikey.begin_transaction()?;
+    pub fn set_pin_last_changed(&mut self) -> Result<()> {
+        let txn = self.begin_transaction()?;
 
-        let mut admin_data = AdminData::read(&txn)?;
+        // A device with no admin data yet gets it created here.
+        let mut admin_data = AdminData::read_or_empty(&txn)?;
 
-        // TODO(tarcieri): double check this is little endian
-        let tnow = SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_secs()
-            .to_le_bytes();
+        let tnow = pin_timestamp(SystemTime::now())?;
 
         admin_data
             .set_item(TAG_ADMIN_TIMESTAMP, &tnow)
@@ -884,6 +901,48 @@ mod tests {
         let released = RefCell::new(Vec::new());
         let result = select_only(candidates, |device| released.borrow_mut().push(device));
         (result, released.into_inner())
+    }
+
+    /// What `set_pin_last_changed` writes is what `config()` reads back.
+    #[cfg(feature = "untested")]
+    #[test]
+    fn pin_timestamp_round_trips_through_config() {
+        use super::pin_timestamp;
+        use crate::{Config, consts::TAG_ADMIN_TIMESTAMP, metadata::AdminData};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let when = UNIX_EPOCH + Duration::from_secs(1_796_000_000);
+        let encoded = pin_timestamp(when).expect("fits in four bytes");
+        assert_eq!(encoded, 1_796_000_000u32.to_le_bytes());
+
+        let mut admin_data = AdminData::default();
+        admin_data
+            .set_item(TAG_ADMIN_TIMESTAMP, &encoded)
+            .expect("set timestamp");
+
+        let config = Config::from_metadata(&admin_data, None);
+        assert_eq!(config.pin_last_changed, Some(when));
+    }
+
+    #[cfg(feature = "untested")]
+    #[test]
+    fn pin_timestamp_outside_the_four_byte_range_is_refused() {
+        use super::pin_timestamp;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        // Last second that fits (February 2106), then one past it.
+        let last = UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX));
+        assert_eq!(pin_timestamp(last), Ok([0xff; 4]));
+        assert_eq!(
+            pin_timestamp(last + Duration::from_secs(1)),
+            Err(Error::RangeError)
+        );
+
+        // Before the epoch.
+        assert_eq!(
+            pin_timestamp(UNIX_EPOCH - Duration::from_secs(1)),
+            Err(Error::GenericError)
+        );
     }
 
     #[cfg(feature = "untested")]

@@ -104,7 +104,10 @@ impl Config {
     ///
     /// `protected_data` is `None` when the PIN-protected data could not be
     /// read because the PIN is not verified.
-    fn from_metadata(admin_data: &AdminData, protected_data: Option<&ProtectedData>) -> Config {
+    pub(crate) fn from_metadata(
+        admin_data: &AdminData,
+        protected_data: Option<&ProtectedData>,
+    ) -> Config {
         let mut config = Self::default();
 
         if let Ok(item) = admin_data.get_item(TAG_ADMIN_FLAGS_1) {
@@ -133,7 +136,8 @@ impl Config {
             if item.len() != CB_ADMIN_TIMESTAMP {
                 error!("pin timestamp in admin metadata is an invalid size");
             } else {
-                // TODO(tarcieri): double-check endianness is correct
+                // Little-endian, as yubico-piv-tool stores it (and as
+                // `YubiKey::set_pin_last_changed` writes it).
                 let pin_last_changed = u32::from_le_bytes([item[0], item[1], item[2], item[3]]);
 
                 if pin_last_changed != 0 {
