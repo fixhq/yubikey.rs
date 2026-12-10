@@ -379,14 +379,6 @@ pub mod yubikey_signer {
         const ALGORITHM: AlgorithmId;
     }
 
-    /// RSA 1024 bits key
-    pub struct Rsa1024;
-
-    impl RsaLength for Rsa1024 {
-        const BIT_LENGTH: usize = 1024;
-        const ALGORITHM: AlgorithmId = AlgorithmId::Rsa1024;
-    }
-
     /// RSA 2048 bits key
     pub struct Rsa2048;
 

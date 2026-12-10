@@ -6,10 +6,10 @@
 //! Supported algorithms:
 //!
 //! - **Encryption**:
-//!   - RSA: `RSA1024`, `RSA2048`, `RSA3072`, `RSA4096`
+//!   - RSA: `RSA2048`, `RSA3072`, `RSA4096`
 //!   - ECC: `ECCP256`, `ECCP384` (NIST curves: P-256, P-384)
 //! - **Signatures**:
-//!   - RSASSA-PKCS#1v1.5: `RSA1024`, `RSA2048`, `RSA3072`, `RSA4096`
+//!   - RSASSA-PKCS#1v1.5: `RSA2048`, `RSA3072`, `RSA4096`
 //!   - ECDSA: `ECCP256`, `ECCP384` (NIST curves: P-256, P-384)
 
 // Adapted from yubico-piv-tool:
@@ -87,6 +87,15 @@ const CB_ECC_POINTP384: usize = 97;
 const TAG_RSA_MODULUS: u8 = 0x81;
 const TAG_RSA_EXP: u8 = 0x82;
 const TAG_ECC_POINT: u8 = 0x86;
+
+/// Algorithm identifier a device reports for a 1024-bit RSA key.
+///
+/// Recognized so it can be refused by name; see [`AlgorithmId`].
+const ALGO_RSA1024: u8 = 0x06;
+
+/// Smallest and largest RSA modulus accepted from a device, in bits.
+const RSA_MIN_BITS: usize = 2048;
+const RSA_MAX_BITS: usize = 4096;
 
 /// OID for ed25519 and x25519 algorithms
 pub const OID_X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
@@ -470,11 +479,11 @@ pub const SLOTS: [SlotId; 25] = [
 ];
 
 /// Algorithm identifiers
+///
+/// 1024-bit RSA is not supported: it offers roughly 80-bit security. A slot
+/// that holds such a key is reported as [`Error::NotSupported`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlgorithmId {
-    /// 1024-bit RSA.
-    Rsa1024,
-
     /// 2048-bit RSA.
     Rsa2048,
 
@@ -502,7 +511,8 @@ impl TryFrom<u8> for AlgorithmId {
 
     fn try_from(value: u8) -> Result<Self> {
         match value {
-            0x06 => Ok(AlgorithmId::Rsa1024),
+            // Recognized but refused, as opposed to an unknown identifier.
+            ALGO_RSA1024 => Err(Error::NotSupported),
             0x07 => Ok(AlgorithmId::Rsa2048),
             0x05 => Ok(AlgorithmId::Rsa3072),
             0x16 => Ok(AlgorithmId::Rsa4096),
@@ -518,7 +528,6 @@ impl TryFrom<u8> for AlgorithmId {
 impl From<AlgorithmId> for u8 {
     fn from(id: AlgorithmId) -> u8 {
         match id {
-            AlgorithmId::Rsa1024 => 0x06,
             AlgorithmId::Rsa2048 => 0x07,
             AlgorithmId::Rsa3072 => 0x05,
             AlgorithmId::Rsa4096 => 0x16,
@@ -539,7 +548,6 @@ impl AlgorithmId {
     #[cfg(feature = "untested")]
     fn get_elem_len(self) -> usize {
         match self {
-            AlgorithmId::Rsa1024 => 64,
             AlgorithmId::Rsa2048 => 128,
             AlgorithmId::Rsa3072 => 192,
             AlgorithmId::Rsa4096 => 256,
@@ -553,10 +561,7 @@ impl AlgorithmId {
     #[cfg(feature = "untested")]
     fn get_param_tag(self) -> u8 {
         match self {
-            AlgorithmId::Rsa1024
-            | AlgorithmId::Rsa2048
-            | AlgorithmId::Rsa3072
-            | AlgorithmId::Rsa4096 => 0x01,
+            AlgorithmId::Rsa2048 | AlgorithmId::Rsa3072 | AlgorithmId::Rsa4096 => 0x01,
             AlgorithmId::EccP256 | AlgorithmId::EccP384 => 0x6,
             AlgorithmId::Ed25519 => 0x07,
             AlgorithmId::X25519 => 0x08,
@@ -798,7 +803,7 @@ impl RsaKeyData {
 
 /// Imports a private RSA encryption or signing key into the YubiKey.
 ///
-/// Errors if `algorithm` isn't `AlgorithmId::Rsa1024` or `AlgorithmId::Rsa2048` or `AlgorithmId::Rsa3072` or `AlgorithmId::Rsa4096`.
+/// Errors if `algorithm` isn't `AlgorithmId::Rsa2048`, `AlgorithmId::Rsa3072` or `AlgorithmId::Rsa4096`.
 #[cfg(feature = "untested")]
 pub fn import_rsa_key(
     yubikey: &mut YubiKey,
@@ -809,10 +814,7 @@ pub fn import_rsa_key(
     pin_policy: PinPolicy,
 ) -> Result<()> {
     match algorithm {
-        AlgorithmId::Rsa1024
-        | AlgorithmId::Rsa2048
-        | AlgorithmId::Rsa3072
-        | AlgorithmId::Rsa4096 => (),
+        AlgorithmId::Rsa2048 | AlgorithmId::Rsa3072 | AlgorithmId::Rsa4096 => (),
         _ => return Err(Error::AlgorithmError),
     }
 
@@ -1164,30 +1166,17 @@ fn read_public_key(
                 _ => Err(Error::AlgorithmError),
             }
         }
-        AlgorithmId::Rsa1024
-        | AlgorithmId::Rsa2048
-        | AlgorithmId::Rsa3072
-        | AlgorithmId::Rsa4096 => {
+        AlgorithmId::Rsa2048 | AlgorithmId::Rsa3072 | AlgorithmId::Rsa4096 => {
             // It appears that the inner application-specific value returned by the
             // YubiKey is constructed such that RSA pubkeys can be parsed in two ways:
             //
             // - Use a full ASN.1 parser on the entire datastructure:
             //
-            //     RSA 1024:
-            //     [127, 73, 129, 136, 129, 129, 128, [ 128 octets ], 130,  3, 1, 0, 1]
-            //     | tag   | len:136 |0x81| len:128 |    modulus    |0x82|len3|  exp  |
-            //
             //     RSA 2048:
             //     [127, 73, 130, 1, 9, 129, 130, 1, 0, [ 256 octets ], 130,  3, 1, 0, 1]
             //     | tag   | len:265  |0x81| len:256  |    modulus    |0x82|len3|  exp  |
             //
-            // - Skip the first 5 bytes and use crate::serialize::get_length during TLV
-            //   parsing (which treats 128 as a single-byte definite length instead of an
-            //   indefinite length):
-            //
-            //     RSA 1024:
-            //     [127, 73, 129, 136, 129, 129, 128, [ 128 octets ], 130,  3, 1, 0, 1]
-            //     |                      |0x81|len128|   modulus   |0x82|len3|  exp  |
+            // - Skip the first 5 bytes and parse the two inner TLVs:
             //
             //     RSA 2048:
             //     [127, 73, 130, 1, 9, 129, 130, 1, 0, [ 256 octets ], 130,  3, 1, 0, 1]
@@ -1215,9 +1204,13 @@ fn read_public_key(
             }
             let exp = exp_tlv.value.to_vec();
 
-            let pubkey = RsaPublicKey::new(
+            // The size limits refuse a device-supplied modulus outside the
+            // key sizes this library supports (in particular anything below
+            // 2048 bits).
+            let pubkey = RsaPublicKey::new_with_size_limits(
                 BoxedUint::from_be_slice_vartime(&modulus),
                 BoxedUint::from_be_slice_vartime(&exp),
+                RSA_MIN_BITS..=RSA_MAX_BITS,
             )
             .map_err(|_| Error::InvalidObject)?;
             Ok(SubjectPublicKeyInfoOwned::from_der(
@@ -1294,9 +1287,13 @@ impl TryFrom<u8> for SlotAlgorithmId {
     fn try_from(value: u8) -> Result<Self> {
         match value {
             0xff => Ok(SlotAlgorithmId::PinPuk),
-            oth => MgmAlgorithmId::try_from(oth)
-                .map(SlotAlgorithmId::Management)
-                .or_else(|_| AlgorithmId::try_from(oth).map(SlotAlgorithmId::Asymmetric)),
+            oth => match MgmAlgorithmId::try_from(oth) {
+                Ok(alg) => Ok(SlotAlgorithmId::Management(alg)),
+                // A recognized management algorithm this library refuses
+                // (3DES): report that, rather than trying it as a key type.
+                Err(Error::NotSupported) => Err(Error::NotSupported),
+                Err(_) => AlgorithmId::try_from(oth).map(SlotAlgorithmId::Asymmetric),
+            },
         }
     }
 }
@@ -1313,9 +1310,53 @@ impl From<SlotAlgorithmId> for u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ManagementSlotId, SLOTS, SlotId};
-    use crate::Error;
+    use super::{AlgorithmId, ManagementSlotId, SLOTS, SlotAlgorithmId, SlotId};
+    use crate::{Error, MgmAlgorithmId};
     use std::collections::HashSet;
+
+    /// 1024-bit RSA (0x06) and a 3DES management key (0x03) are known and
+    /// refused; an unknown identifier is a different error.
+    #[test]
+    fn weak_algorithms_are_recognized_and_refused() {
+        assert_eq!(AlgorithmId::try_from(0x06), Err(Error::NotSupported));
+        assert_eq!(SlotAlgorithmId::try_from(0x06), Err(Error::NotSupported));
+        assert_eq!(SlotAlgorithmId::try_from(0x03), Err(Error::NotSupported));
+
+        assert_eq!(AlgorithmId::try_from(0x99), Err(Error::AlgorithmError));
+        assert_eq!(SlotAlgorithmId::try_from(0x99), Err(Error::AlgorithmError));
+    }
+
+    #[test]
+    fn slot_algorithms_are_classified() {
+        assert_eq!(SlotAlgorithmId::try_from(0xff), Ok(SlotAlgorithmId::PinPuk));
+        assert_eq!(
+            SlotAlgorithmId::try_from(0x0a),
+            Ok(SlotAlgorithmId::Management(MgmAlgorithmId::Aes192))
+        );
+        assert_eq!(
+            SlotAlgorithmId::try_from(0x07),
+            Ok(SlotAlgorithmId::Asymmetric(AlgorithmId::Rsa2048))
+        );
+        assert_eq!(
+            SlotAlgorithmId::try_from(0xe0),
+            Ok(SlotAlgorithmId::Asymmetric(AlgorithmId::Ed25519))
+        );
+    }
+
+    #[test]
+    fn asymmetric_algorithm_ids_round_trip() {
+        for algorithm in [
+            AlgorithmId::Rsa2048,
+            AlgorithmId::Rsa3072,
+            AlgorithmId::Rsa4096,
+            AlgorithmId::EccP256,
+            AlgorithmId::EccP384,
+            AlgorithmId::Ed25519,
+            AlgorithmId::X25519,
+        ] {
+            assert_eq!(AlgorithmId::try_from(u8::from(algorithm)), Ok(algorithm));
+        }
+    }
 
     const MANAGEMENT_SLOTS: [SlotId; 3] = [
         SlotId::Management(ManagementSlotId::Pin),

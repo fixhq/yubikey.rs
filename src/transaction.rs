@@ -38,11 +38,6 @@ fn authenticate_request(input: &[u8], algorithm: AlgorithmId, decipher: bool) ->
     let in_len = input.len();
 
     match algorithm {
-        AlgorithmId::Rsa1024 => {
-            if in_len != 128 {
-                return Err(Error::SizeError);
-            }
-        }
         AlgorithmId::Rsa2048 => {
             if in_len != 256 {
                 return Err(Error::SizeError);

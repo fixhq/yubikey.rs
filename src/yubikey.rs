@@ -57,7 +57,7 @@ use {
         apdu::StatusWords,
         consts::{TAG_ADMIN_FLAGS_1, TAG_ADMIN_TIMESTAMP},
         metadata::AdminData,
-        mgm,
+        mgm::{self, MgmAlgorithmId},
         transaction::ChangeRefAction,
     },
     std::time::{SystemTime, UNIX_EPOCH},
@@ -65,10 +65,6 @@ use {
 
 /// Flag for PUK blocked
 pub(crate) const ADMIN_FLAGS_1_PUK_BLOCKED: u8 = 0x01;
-
-/// 3DES authentication
-#[cfg(feature = "untested")]
-pub(crate) const ALGO_3DES: u8 = 0x03;
 
 /// Card management key
 pub(crate) const KEY_CARDMGM: u8 = 0x9b;
@@ -693,43 +689,56 @@ impl YubiKey {
         txn.save_object(object_id, indata)
     }
 
-    /// Get an auth challenge.
+    /// Get a challenge for authenticating with the management key.
+    ///
+    /// For callers that hold the management key somewhere this library cannot
+    /// reach (an HSM, another process): encrypt the returned block with the
+    /// key and pass the result to [`YubiKey::verify_auth_response`]. Every AES
+    /// key size uses a 16-byte block. `algorithm` must be the algorithm of the
+    /// device's management key.
     #[cfg(feature = "untested")]
-    pub fn get_auth_challenge(&mut self) -> Result<[u8; 8]> {
+    pub fn get_auth_challenge(&mut self, algorithm: MgmAlgorithmId) -> Result<[u8; 16]> {
         let txn = self.begin_transaction()?;
 
         let response = Apdu::new(Ins::Authenticate)
-            .params(ALGO_3DES, KEY_CARDMGM)
-            .data([0x7c, 0x02, 0x81, 0x00])?
+            .params(algorithm.into(), KEY_CARDMGM)
+            .data([TAG_DYN_AUTH, 0x02, 0x81, 0x00])?
             .transmit(&txn, 261)?;
 
         if !response.is_success() {
             return Err(Error::AuthenticationError);
         }
 
+        // 7c <len> 81 <len> <challenge>
         Ok(response
             .data()
-            .get(4..12)
+            .get(4..20)
             .ok_or(Error::SizeError)?
             .try_into()?)
     }
 
-    /// Verify an auth response.
+    /// Verify the response to a challenge from [`YubiKey::get_auth_challenge`].
+    ///
+    /// This must be the next call after `get_auth_challenge`, with the same
+    /// `algorithm`.
     #[cfg(feature = "untested")]
-    pub fn verify_auth_response(&mut self, response: [u8; 8]) -> Result<()> {
-        let mut data = [0u8; 12];
-        data[0] = 0x7c;
-        data[1] = 0x0a;
+    pub fn verify_auth_response(
+        &mut self,
+        algorithm: MgmAlgorithmId,
+        response: [u8; 16],
+    ) -> Result<()> {
+        let mut data = [0u8; 20];
+        data[0] = TAG_DYN_AUTH;
+        data[1] = 0x12;
         data[2] = 0x82;
-        data[3] = 0x08;
-        data[4..12].copy_from_slice(&response);
+        data[3] = 0x10;
+        data[4..].copy_from_slice(&response);
 
         // Must directly follow `get_auth_challenge`.
         let txn = self.begin_transaction_without_reselect()?;
 
-        // send the response to the card and a challenge of our own.
         let status_words = Apdu::new(Ins::Authenticate)
-            .params(ALGO_3DES, KEY_CARDMGM)
+            .params(algorithm.into(), KEY_CARDMGM)
             .data(data)?
             .transmit(&txn, 261)?
             .status_words();

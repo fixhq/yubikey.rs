@@ -57,8 +57,6 @@ use {
         },
         serialization::Tlv,
     },
-    pbkdf2::pbkdf2_hmac,
-    sha1::Sha1,
     zeroize::Zeroizing,
 };
 
@@ -74,17 +72,16 @@ pub(crate) const APPLET_ID: &[u8] = &[0xa0, 0x00, 0x00, 0x05, 0x27, 0x47, 0x11, 
 
 pub(crate) const ADMIN_FLAGS_1_PROTECTED_MGM: u8 = 0x02;
 
-#[cfg(feature = "untested")]
-const CB_ADMIN_SALT: usize = 16;
-
-/// The default MGM key loaded for both Triple-DES and AES keys
+/// The factory default MGM key (used as an AES-192 key)
 const DEFAULT_MGM_KEY: [u8; 24] = [
     1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8,
 ];
 
-/// Number of PBKDF2 iterations to use when deriving from a password
-#[cfg(feature = "untested")]
-const ITER_MGM_PBKDF2: u32 = 10000;
+/// Algorithm identifier a device reports for a Triple-DES management key.
+///
+/// 3DES is recognized so it can be refused by name; this library cannot
+/// authenticate with it.
+const ALGO_3DES: u8 = 0x03;
 
 /// Management Key (MGM) key types (manual/derived/protected).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -92,7 +89,8 @@ pub enum MgmType {
     /// Manual
     Manual = 0,
 
-    /// Derived
+    /// Derived from the PIN. Reported so a device set up this way can be
+    /// recognized; this library cannot derive or use such a key.
     Derived = 1,
 
     /// Protected
@@ -100,10 +98,11 @@ pub enum MgmType {
 }
 
 /// Management key algorithm identifiers
+///
+/// Triple-DES is not supported. A device whose management key is 3DES has to
+/// be switched to AES with another tool before this library can manage it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MgmAlgorithmId {
-    /// Triple DES (3DES) in EDE mode
-    ThreeDes,
     /// AES-128
     Aes128,
     /// AES-192
@@ -117,7 +116,11 @@ impl TryFrom<u8> for MgmAlgorithmId {
 
     fn try_from(value: u8) -> Result<Self> {
         match value {
-            0x03 => Ok(MgmAlgorithmId::ThreeDes),
+            // Recognized but refused, as opposed to an unknown identifier.
+            ALGO_3DES => {
+                error!("the management key uses 3DES, which is not supported; change it to AES");
+                Err(Error::NotSupported)
+            }
             0x08 => Ok(MgmAlgorithmId::Aes128),
             0x0a => Ok(MgmAlgorithmId::Aes192),
             0x0c => Ok(MgmAlgorithmId::Aes256),
@@ -129,7 +132,6 @@ impl TryFrom<u8> for MgmAlgorithmId {
 impl From<MgmAlgorithmId> for u8 {
     fn from(id: MgmAlgorithmId) -> u8 {
         match id {
-            MgmAlgorithmId::ThreeDes => 0x03,
             MgmAlgorithmId::Aes128 => 0x08,
             MgmAlgorithmId::Aes192 => 0x0a,
             MgmAlgorithmId::Aes256 => 0x0c,
@@ -164,13 +166,12 @@ impl MgmAlgorithmId {
 /// This key is used to authenticate to the management applet running on
 /// a YubiKey in order to perform administrative functions.
 ///
-/// The only supported algorithm for MGM keys are 3DES and AES.
+/// The supported algorithms for MGM keys are AES-128, AES-192 and AES-256.
 #[derive(Clone, ZeroizeOnDrop)]
 pub struct MgmKey(MgmKeyKind);
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 enum MgmKeyKind {
-    Tdes(Key<des::TdesEde3>),
     Aes128(Key<aes::Aes128>),
     Aes192(Key<aes::Aes192>),
     Aes256(Key<aes::Aes256>),
@@ -180,9 +181,6 @@ impl MgmKey {
     /// Generates a random MGM key for the given algorithm.
     pub fn generate(alg: MgmAlgorithmId, rng: &mut impl TryCryptoRng) -> Result<Self> {
         let kind = match alg {
-            MgmAlgorithmId::ThreeDes => {
-                Key::<des::TdesEde3>::try_generate_from_rng(rng).map(MgmKeyKind::Tdes)
-            }
             MgmAlgorithmId::Aes128 => {
                 Key::<aes::Aes128>::try_generate_from_rng(rng).map(MgmKeyKind::Aes128)
             }
@@ -198,12 +196,6 @@ impl MgmKey {
             Error::KeyError
         })?;
 
-        // Reject the negligibly-rare case of a randomly generated weak 3DES key
-        // so `generate` upholds the same weak-key guarantee as `from_bytes`.
-        if let MgmKeyKind::Tdes(key) = &kind {
-            des::weak_key_test(key.as_slice()).map_err(|_| Error::KeyError)?;
-        }
-
         Ok(Self(kind))
     }
 
@@ -215,38 +207,19 @@ impl MgmKey {
 
     /// Parses an MGM key from the given byte slice.
     ///
-    /// Returns an error if the slice is an invalid size or the key is weak.
+    /// Returns an error if the slice is an invalid size.
     ///
-    /// If `alg` is `None`, the algorithm will be selected based on the length of the
-    /// slice, returning an error if there is not a unique match. Note that 24-byte keys
-    /// are ambiguous between 3DES and AES-192; use [`MgmKey::from_bytes_for`] or pass
-    /// an explicit `alg` to disambiguate.
+    /// If `alg` is `None`, the algorithm is selected from the length of the
+    /// slice: 16 bytes is AES-128, 24 bytes is AES-192 and 32 bytes is AES-256.
     pub fn from_bytes(bytes: impl AsRef<[u8]>, alg: Option<MgmAlgorithmId>) -> Result<Self> {
         match alg {
             Some(alg) => Self::parse_key(alg, bytes),
             None => match bytes.as_ref().len() {
                 16 => Self::parse_key(MgmAlgorithmId::Aes128, bytes),
-                // 24 bytes is ambiguous: could be 3DES or AES-192.
-                // Use from_bytes_for() to resolve via firmware version.
-                24 => Err(Error::ParseError),
+                24 => Self::parse_key(MgmAlgorithmId::Aes192, bytes),
                 32 => Self::parse_key(MgmAlgorithmId::Aes256, bytes),
                 _ => Err(Error::ParseError),
             },
-        }
-    }
-
-    /// Parses an MGM key from the given byte slice, using the YubiKey's firmware version
-    /// to select the correct algorithm when the key length is ambiguous.
-    ///
-    /// For 16-byte and 32-byte keys, the algorithm is unambiguous (AES-128 and AES-256).
-    /// A 24-byte key is taken to be AES-192, the default on every supported firmware.
-    pub fn from_bytes_for(bytes: impl AsRef<[u8]>, _yubikey: &YubiKey) -> Result<Self> {
-        let len = bytes.as_ref().len();
-        match len {
-            16 => Self::parse_key(MgmAlgorithmId::Aes128, bytes),
-            24 => Self::parse_key(MgmAlgorithmId::DEFAULT, bytes),
-            32 => Self::parse_key(MgmAlgorithmId::Aes256, bytes),
-            _ => Err(Error::ParseError),
         }
     }
 
@@ -262,51 +235,6 @@ impl MgmKey {
     /// This will wipe any metadata related to derived and PIN-protected management keys.
     pub fn set_default(yubikey: &mut YubiKey) -> Result<()> {
         Self::get_default(yubikey)?.set_manual(yubikey, false)
-    }
-
-    /// Derives a 3DES management key (MGM) from a stored salt.
-    ///
-    /// # Security
-    ///
-    /// Warning: PIN-derived mode is not secure. You should not use this technique. It is
-    /// offered only for backwards compatibility.
-    ///
-    /// The key is derived with PBKDF2-HMAC-SHA1 at only 10,000 iterations from a
-    /// salt that is readable from the card without authentication, over a PIN
-    /// space of 6–8 digits — a captured management-key exchange enables a
-    /// sub-second offline brute-force. Provision a random key with
-    /// [`MgmKey::generate_for`] and store it via [`MgmKey::set_protected`] instead.
-    #[cfg(feature = "untested")]
-    #[deprecated(
-        since = "0.9.0",
-        note = "PIN-derived MGM keys are insecure (PBKDF2-HMAC-SHA1, 10k iterations, card-readable salt); use MgmKey::generate_for + MgmKey::set_protected instead"
-    )]
-    pub fn get_derived(yubikey: &mut YubiKey, pin: &[u8]) -> Result<Self> {
-        let txn = yubikey.begin_transaction()?;
-
-        // Check the key algorithm.
-        let alg = MgmAlgorithmId::query(&txn)?;
-        if alg != MgmAlgorithmId::ThreeDes {
-            return Err(Error::NotSupported);
-        }
-
-        // recover management key
-        let admin_data = AdminData::read(&txn)?;
-        let salt = admin_data.get_item(TAG_ADMIN_SALT)?;
-
-        if salt.len() != CB_ADMIN_SALT {
-            error!(
-                "derived MGM salt exists, but is incorrect size: {} (expected {})",
-                salt.len(),
-                CB_ADMIN_SALT
-            );
-
-            return Err(Error::GenericError);
-        }
-
-        let mut mgm = Key::<des::TdesEde3>::default();
-        pbkdf2_hmac::<Sha1>(pin, salt, ITER_MGM_PBKDF2, &mut mgm);
-        Ok(Self(MgmKeyKind::Tdes(mgm)))
     }
 
     /// Get protected management key (MGM)
@@ -481,7 +409,6 @@ impl MgmKey {
     /// Returns the ID used to identify the key algorithm with APDU packets.
     pub fn algorithm_id(&self) -> MgmAlgorithmId {
         match &self.0 {
-            MgmKeyKind::Tdes(_) => MgmAlgorithmId::ThreeDes,
             MgmKeyKind::Aes128(_) => MgmAlgorithmId::Aes128,
             MgmKeyKind::Aes192(_) => MgmAlgorithmId::Aes192,
             MgmKeyKind::Aes256(_) => MgmAlgorithmId::Aes256,
@@ -491,7 +418,6 @@ impl MgmKey {
     /// Returns the key size in bytes.
     pub(crate) fn key_size(&self) -> u8 {
         match &self.0 {
-            MgmKeyKind::Tdes(_) => <des::TdesEde3 as KeySizeUser>::KeySize::U8,
             MgmKeyKind::Aes128(_) => <aes::Aes128 as KeySizeUser>::KeySize::U8,
             MgmKeyKind::Aes192(_) => <aes::Aes192 as KeySizeUser>::KeySize::U8,
             MgmKeyKind::Aes256(_) => <aes::Aes256 as KeySizeUser>::KeySize::U8,
@@ -500,20 +426,9 @@ impl MgmKey {
 
     /// Parses an MGM key from the given byte slice.
     ///
-    /// Returns an error if the algorithm is unsupported, or the slice is the wrong size,
-    /// or the key is weak.
+    /// Returns an error if the slice is the wrong size for the algorithm.
     fn parse_key(alg: MgmAlgorithmId, bytes: impl AsRef<[u8]>) -> Result<Self> {
         match alg {
-            MgmAlgorithmId::ThreeDes => {
-                let key =
-                    Key::<des::TdesEde3>::try_from(bytes.as_ref()).map_err(|_| Error::SizeError)?;
-                // Honor the documented contract: reject weak 3DES keys, including
-                // degenerate equal-subkey keys that collapse 3DES-EDE to single
-                // 56-bit DES. `try_from` above guarantees a 24-byte key, so
-                // `weak_key_test` cannot panic on the length assertion.
-                des::weak_key_test(bytes.as_ref()).map_err(|_| Error::KeyError)?;
-                Ok(MgmKeyKind::Tdes(key))
-            }
             MgmAlgorithmId::Aes128 => Key::<aes::Aes128>::try_from(bytes.as_ref())
                 .map_err(|_| Error::SizeError)
                 .map(MgmKeyKind::Aes128),
@@ -532,9 +447,6 @@ impl MgmKey {
     /// Returns an error if the block is the wrong size.
     fn encrypt_block(&self, block: &mut [u8]) -> Result<()> {
         match &self.0 {
-            MgmKeyKind::Tdes(k) => {
-                des::TdesEde3::new(k).encrypt_block(block.try_into().map_err(|_| Error::SizeError)?)
-            }
             MgmKeyKind::Aes128(k) => {
                 aes::Aes128::new(k).encrypt_block(block.try_into().map_err(|_| Error::SizeError)?)
             }
@@ -553,9 +465,6 @@ impl MgmKey {
     /// Returns an error if the block is the wrong size.
     fn decrypt_block(&self, block: &mut [u8]) -> Result<()> {
         match &self.0 {
-            MgmKeyKind::Tdes(k) => {
-                des::TdesEde3::new(k).decrypt_block(block.try_into().map_err(|_| Error::SizeError)?)
-            }
             MgmKeyKind::Aes128(k) => {
                 aes::Aes128::new(k).decrypt_block(block.try_into().map_err(|_| Error::SizeError)?)
             }
@@ -594,7 +503,6 @@ impl MgmKey {
 impl AsRef<[u8]> for MgmKey {
     fn as_ref(&self) -> &[u8] {
         match &self.0 {
-            MgmKeyKind::Tdes(k) => k.as_ref(),
             MgmKeyKind::Aes128(k) => k.as_ref(),
             MgmKeyKind::Aes192(k) => k.as_ref(),
             MgmKeyKind::Aes256(k) => k.as_ref(),
@@ -1074,5 +982,103 @@ impl DeviceFlags {
         let (i, _) = eof(i)?;
 
         Ok((i, v))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MgmAlgorithmId, MgmKey};
+    use crate::Error;
+
+    #[test]
+    fn key_length_selects_the_aes_variant() {
+        for (len, algorithm) in [
+            (16, MgmAlgorithmId::Aes128),
+            (24, MgmAlgorithmId::Aes192),
+            (32, MgmAlgorithmId::Aes256),
+        ] {
+            let key = MgmKey::from_bytes(vec![0x42; len], None).expect("valid key length");
+            assert_eq!(key.algorithm_id(), algorithm);
+            assert_eq!(key.as_ref().len(), len);
+            assert_eq!(usize::from(key.key_size()), len);
+        }
+    }
+
+    #[test]
+    fn other_key_lengths_are_refused() {
+        for len in [0, 8, 15, 17, 23, 25, 31, 33] {
+            assert_eq!(
+                MgmKey::from_bytes(vec![0; len], None).err(),
+                Some(Error::ParseError),
+                "{len}-byte key"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_algorithm_must_match_the_key_length() {
+        assert_eq!(
+            MgmKey::from_bytes([0u8; 16], Some(MgmAlgorithmId::Aes192)).err(),
+            Some(Error::SizeError)
+        );
+        assert_eq!(
+            MgmKey::from_bytes([0u8; 24], Some(MgmAlgorithmId::Aes256)).err(),
+            Some(Error::SizeError)
+        );
+    }
+
+    #[test]
+    fn algorithm_ids_round_trip() {
+        for algorithm in [
+            MgmAlgorithmId::Aes128,
+            MgmAlgorithmId::Aes192,
+            MgmAlgorithmId::Aes256,
+        ] {
+            assert_eq!(MgmAlgorithmId::try_from(u8::from(algorithm)), Ok(algorithm));
+        }
+    }
+
+    /// 3DES is known and refused; an identifier nobody has heard of is a
+    /// different error.
+    #[test]
+    fn triple_des_is_recognized_and_refused() {
+        assert_eq!(MgmAlgorithmId::try_from(0x03), Err(Error::NotSupported));
+        assert_eq!(MgmAlgorithmId::try_from(0x99), Err(Error::AlgorithmError));
+    }
+
+    /// Known-answer test from FIPS-197 appendix C.2 (AES-192).
+    #[test]
+    fn challenge_response_matches_fips_197_vector() {
+        let key_bytes: Vec<u8> = (0x00..=0x17).collect();
+        let plaintext = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        let ciphertext = [
+            0xdd, 0xa9, 0x7c, 0xa4, 0x86, 0x4c, 0xdf, 0xe0, 0x6e, 0xaf, 0x70, 0xa0, 0xec, 0x0d,
+            0x71, 0x91,
+        ];
+
+        let key = MgmKey::from_bytes(key_bytes, None).expect("24-byte key");
+        assert_eq!(key.algorithm_id(), MgmAlgorithmId::Aes192);
+
+        // The card sends its challenge encrypted; we decrypt it.
+        assert_eq!(key.card_challenge(&ciphertext), Ok(plaintext.to_vec()));
+
+        // The card proves it knows the key by encrypting our challenge.
+        assert_eq!(key.check_challenge(&plaintext, &ciphertext), Ok(()));
+
+        let mut wrong = ciphertext;
+        wrong[0] ^= 0x01;
+        assert_eq!(
+            key.check_challenge(&plaintext, &wrong),
+            Err(Error::AuthenticationError)
+        );
+
+        // An 8-byte (3DES-sized) block is not accepted.
+        assert_eq!(
+            key.check_challenge(&plaintext[..8], &ciphertext[..8]),
+            Err(Error::SizeError)
+        );
     }
 }

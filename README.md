@@ -55,12 +55,12 @@ on which devices support PIV and the available functionality.
 
 ### Supported Algorithms
 
-- **Management key authentication**: `3DES`, `AES-128`, `AES-192`, `AES-256`
+- **Management key authentication**: `AES-128`, `AES-192`, `AES-256`
 - **Encryption**:
-  - RSA: `RSA1024`, `RSA2048`, `RSA3072`, `RSA4096`
+  - RSA: `RSA2048`, `RSA3072`, `RSA4096`
   - ECC: `ECCP256`, `ECCP384` (NIST curves: P-256, P-384)
 - **Signatures**:
-  - RSASSA-PKCS#1v1.5: `RSA1024`, `RSA2048`, `RSA3072`, `RSA4096`
+  - RSASSA-PKCS#1v1.5: `RSA2048`, `RSA3072`, `RSA4096`
   - ECDSA: `ECCP256`, `ECCP384` (NIST curves: P-256, P-384)
   - Ed25519 (experimental)
 
@@ -69,6 +69,10 @@ NOTE:
 - RSASSA-PSS signatures and RSA-OAEP encryption may be supportable (TBD)
 - Everything above is available on every supported firmware; see
   [Supported YubiKeys](#supported-yubikeys).
+- 3DES management keys and 1024-bit RSA keys are deliberately not supported.
+  A YubiKey whose management key is still 3DES must be switched to AES with
+  another tool (for example `ykman piv access change-management-key`) before
+  this library can manage it; signing with its keys works regardless.
 
 ## Minimum Supported Rust Version
 

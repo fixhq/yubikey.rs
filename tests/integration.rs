@@ -268,7 +268,7 @@ fn generate_self_signed_cert<KT: yubikey_signer::KeyType>() -> Certificate {
 #[test]
 #[ignore]
 fn generate_self_signed_rsa_cert() {
-    let cert = generate_self_signed_cert::<yubikey_signer::YubiRsa<yubikey_signer::Rsa1024>>();
+    let cert = generate_self_signed_cert::<yubikey_signer::YubiRsa<yubikey_signer::Rsa2048>>();
 
     //
     // Verify that the certificate is signed correctly
@@ -278,10 +278,10 @@ fn generate_self_signed_rsa_cert() {
     let pubkey = pkcs1v15::VerifyingKey::<Sha256>::new(pubkey);
 
     let data = cert.cert.to_der().expect("serialize certificate");
-    let tbs_cert_len = u16::from_be_bytes(data[6..8].try_into().unwrap()) as usize;
-    let msg = &data[4..8 + tbs_cert_len];
-    let sig = pkcs1v15::Signature::try_from(&data[data.len() - 128..]).unwrap();
-    let hash = Sha256::digest(msg);
+    let (tbs_range, sig_bytes) = extract_tbs_and_signature(&data);
+    assert_eq!(sig_bytes.len(), 256, "2048-bit RSA signature");
+    let sig = pkcs1v15::Signature::try_from(sig_bytes).unwrap();
+    let hash = Sha256::digest(&data[tbs_range]);
 
     assert!(pubkey.verify_prehash(&hash, &sig).is_ok());
 }
