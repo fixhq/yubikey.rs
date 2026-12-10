@@ -6,13 +6,13 @@ Command-line interface for performing encryption and signing using RSA/ECC keys
 stored on YubiKey devices.
 """
 authors = ["Tony Arcieri <tony@iqlusion.io>"]
-license = "BSD-2-Clause"
-repository = "https://github.com/iqlusioninc/yubikey.rs"
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
 categories = ["command-line-utilities", "cryptography", "hardware-support"]
 keywords = ["ecdsa", "rsa", "piv", "pcsc", "yubikey"]
-edition = "2024"
-rust-version = "1.100"
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
@@ -24,3 +24,6 @@ sha2.workspace = true
 termcolor = "1.4.1"
 x509-cert.workspace = true
 yubikey = { version = "=0.9.0-pre.0", path = ".." }
+
+[lints]
+workspace = true

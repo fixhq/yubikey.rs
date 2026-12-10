@@ -3,15 +3,9 @@
     html_logo_url = "https://raw.githubusercontent.com/iqlusioninc/yubikey.rs/main/img/logo-sq.png"
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![forbid(unsafe_code)]
-#![warn(
-    clippy::mod_module_files,
-    clippy::unwrap_used,
-    missing_docs,
-    rust_2018_idioms,
-    unused_lifetimes,
-    unused_qualifications
-)]
+// Workspace-wide lints (including `forbid(unsafe_code)`) are set in the root
+// Cargo.toml under `[workspace.lints]`; these two apply to the library only.
+#![warn(clippy::mod_module_files, clippy::unwrap_used)]
 
 // Adapted from yubico-piv-tool:
 // <https://github.com/Yubico/yubico-piv-tool/>

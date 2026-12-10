@@ -1,3 +1,5 @@
+//! Enables the YubiHSM Auth applet over USB using the management applet.
+
 #![cfg(feature = "untested")]
 
 use yubikey::{YubiKey, mgm};
