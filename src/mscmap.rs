@@ -30,7 +30,7 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use crate::{consts::CB_OBJ_MAX, piv::SlotId, serialization::*, Error, Result, YubiKey};
+use crate::{Error, Result, YubiKey, consts::CB_OBJ_MAX, piv::SlotId, serialization::*};
 use log::error;
 
 const OBJ_MSCMAP: u32 = 0x005f_ff10;
@@ -203,7 +203,7 @@ impl<'a> TryFrom<&'a [u8]> for MsContainer {
 #[cfg(test)]
 mod tests {
     use super::MsContainer;
-    use crate::{piv::SlotId, Error};
+    use crate::{Error, piv::SlotId};
 
     /// Builds a record with a distinct value in every byte position.
     fn record() -> [u8; MsContainer::REC_LEN] {

@@ -3,20 +3,20 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs, rust_2018_idioms, trivial_casts, unused_qualifications)]
 
+use cipher::common::Generate;
 #[cfg(feature = "untested")]
 use cipher::common::getrandom::SysRng;
-use cipher::common::Generate;
 use log::trace;
 use once_cell::sync::Lazy;
-use rsa::{pkcs1v15, PublicKey as RsaPublicKey};
+use rsa::{PublicKey as RsaPublicKey, pkcs1v15};
 use sha2::{Digest, Sha256};
 use signature::hazmat::PrehashVerifier;
 use std::{env, ops::Range, str::FromStr, sync::Mutex, time::Duration};
 use x509_cert::{der::Encode, name::Name, serial_number::SerialNumber, time::Validity};
 use yubikey::{
-    certificate::{yubikey_signer, Certificate},
-    piv::{self, AlgorithmId, Key, ManagementSlotId, RetiredSlotId, SlotId},
     Error, MgmKey, PinPolicy, Serial, TouchPolicy, YubiKey,
+    certificate::{Certificate, yubikey_signer},
+    piv::{self, AlgorithmId, Key, ManagementSlotId, RetiredSlotId, SlotId},
 };
 
 /// Read a DER tag+length and return the byte range of the full TLV and the offset after it.
@@ -189,10 +189,12 @@ fn test_set_mgmkey() {
     assert!(yubikey.authenticate(&default_key).is_ok());
 
     // Set a protected management key.
-    assert!(MgmKey::generate_for(&yubikey, &mut rng)
-        .unwrap()
-        .set_protected(&mut yubikey)
-        .is_ok());
+    assert!(
+        MgmKey::generate_for(&yubikey, &mut rng)
+            .unwrap()
+            .set_protected(&mut yubikey)
+            .is_ok()
+    );
     let protected = MgmKey::get_protected(&mut yubikey).unwrap();
     assert!(yubikey.authenticate(&default_key).is_err());
     assert!(yubikey.authenticate(&protected).is_ok());

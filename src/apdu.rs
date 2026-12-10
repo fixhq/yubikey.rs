@@ -30,7 +30,7 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use crate::{transaction::Transaction, Buffer, Error, Result};
+use crate::{Buffer, Error, Result, transaction::Transaction};
 use core::fmt;
 use log::{error, trace};
 use zeroize::{Zeroize, Zeroizing};
