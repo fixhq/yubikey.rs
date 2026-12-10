@@ -182,8 +182,8 @@ pub fn print_cert_info(
         // The slot could not be read or holds something unusable: show that,
         // so it is not mistaken for an empty slot.
         Err(e) => {
-            print_cert_attr(stream, "Slot", format!("{:x}", slot_id))?;
-            print_cert_attr(stream, "Error", e)?;
+            print_attr(stream, "Slot", format!("{:x}", slot_id))?;
+            print_attr(stream, "Error", e)?;
             return Ok(());
         }
     };
@@ -193,8 +193,8 @@ pub fn print_cert_info(
         cert.to_der()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
     );
-    print_cert_attr(stream, "Slot", format!("{:x}", slot_id))?;
-    print_cert_attr(
+    print_attr(stream, "Slot", format!("{:x}", slot_id))?;
+    print_attr(
         stream,
         "Algorithm",
         cert.tbs_certificate()
@@ -203,19 +203,19 @@ pub fn print_cert_info(
             .oid,
     )?;
 
-    print_cert_attr(stream, "Subject", cert.tbs_certificate().subject())?;
-    print_cert_attr(stream, "Issuer", cert.tbs_certificate().issuer())?;
-    print_cert_attr(
+    print_attr(stream, "Subject", cert.tbs_certificate().subject())?;
+    print_attr(stream, "Issuer", cert.tbs_certificate().issuer())?;
+    print_attr(
         stream,
         "Fingerprint",
         hex::upper::encode_string(&fingerprint),
     )?;
-    print_cert_attr(
+    print_attr(
         stream,
         "Not Before",
         cert.tbs_certificate().validity().not_before,
     )?;
-    print_cert_attr(
+    print_attr(
         stream,
         "Not After",
         cert.tbs_certificate().validity().not_after,
@@ -224,8 +224,42 @@ pub fn print_cert_info(
     Ok(())
 }
 
-/// Print a status attribute
-fn print_cert_attr(
+/// Makes text that came from a device safe to print.
+///
+/// Certificate fields, reader names and the like are chosen by whoever set up
+/// the device, not by the person looking at the terminal. Control characters
+/// (which include the escape that starts a terminal control sequence, and
+/// line breaks that could fake extra output lines) and invisible or
+/// direction-changing Unicode characters are shown as `\u{..}` escapes
+/// instead of being sent to the terminal.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+
+    for c in text.chars() {
+        if c.is_control() || is_invisible_or_bidi(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+
+    out
+}
+
+/// Zero-width characters, line and paragraph separators, and the characters
+/// that override or isolate text direction.
+fn is_invisible_or_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Print a labeled attribute. The value is passed through [`printable`].
+pub fn print_attr(
     stream: &mut StandardStreamLock<'_>,
     name: &str,
     value: impl ToString,
@@ -233,7 +267,60 @@ fn print_cert_attr(
     stream.set_color(ColorSpec::new().set_bold(true))?;
     write!(stream, "{:>12}:", name)?;
     stream.reset()?;
-    writeln!(stream, " {}", value.to_string())?;
+    writeln!(stream, " {}", printable(&value.to_string()))?;
     stream.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::printable;
+
+    #[test]
+    fn ordinary_text_is_unchanged() {
+        for text in [
+            "CN=Alice Example,O=Example Corp",
+            "Yubico YubiKey OTP+FIDO+CCID 00 00",
+            "Zo\u{eb} M\u{fc}ller \u{2014} \u{65e5}\u{672c}\u{8a9e}",
+            "",
+        ] {
+            assert_eq!(printable(text), text);
+        }
+    }
+
+    /// An escape sequence that would clear the screen or recolor the output.
+    #[test]
+    fn terminal_escape_sequences_are_shown_not_sent() {
+        assert_eq!(
+            printable("CN=evil\u{1b}[2J\u{1b}[31m"),
+            "CN=evil\\u{1b}[2J\\u{1b}[31m"
+        );
+        assert!(!printable("\u{1b}]0;title\u{7}").contains(['\u{1b}', '\u{7}']));
+    }
+
+    /// Line breaks could make one field look like several lines of output.
+    #[test]
+    fn line_breaks_are_shown_not_sent() {
+        assert_eq!(
+            printable("CN=a\n      Slot: 9a\r"),
+            "CN=a\\u{a}      Slot: 9a\\u{d}"
+        );
+        assert!(
+            !printable("a\u{2028}b\u{2029}c\u{85}d\u{0}e")
+                .contains(['\u{2028}', '\u{2029}', '\u{85}', '\u{0}'])
+        );
+    }
+
+    /// Direction overrides can make text read as something it is not.
+    #[test]
+    fn direction_and_invisible_characters_are_shown_not_sent() {
+        let spoofed = "CN=\u{202e}moc.elpmaxe\u{202c}\u{200b}\u{feff}\u{2066}";
+        let shown = printable(spoofed);
+
+        assert_eq!(
+            shown,
+            "CN=\\u{202e}moc.elpmaxe\\u{202c}\\u{200b}\\u{feff}\\u{2066}"
+        );
+        assert!(shown.is_ascii());
+    }
 }

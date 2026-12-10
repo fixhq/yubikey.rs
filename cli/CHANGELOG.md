@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `yubikey version` and `yubikey readers` no longer open a YubiKey first, so `version` works with no key attached and `readers` works with several.
 - `yubikey readers` lists every reader and says why one cannot be used, instead of leaving it out.
 - `yubikey status` prints an error line for a slot it cannot read.
+- Text that comes from the device (certificate subject and issuer, reader names) is printed with control characters and invisible or direction-changing Unicode characters shown as escapes, so it cannot send terminal control sequences or fake extra lines of output.
+- `yubikey readers` and `yubikey status` no longer reset the YubiKeys they look at, which cleared PIN verification for other programs using the same key.
 
 ## 0.7.0 (2022-11-14)
 

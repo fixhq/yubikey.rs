@@ -372,6 +372,14 @@ impl YubiKey {
     /// `YubiKey` implements `Drop` which automatically disconnects the card using
     /// `Disposition::ResetCard`; you only need to call this function if you want to
     /// handle errors or use a different disposition method.
+    ///
+    /// The reset on drop is what clears PIN verification and management key
+    /// authentication, so that no other program sharing the card can ride on
+    /// them. It also clears the state other programs have built up with the
+    /// card. [`Disposition::LeaveCard`](crate::Disposition::LeaveCard) avoids
+    /// disturbing them, and is the right choice **only** for a session that
+    /// never verified the PIN or authenticated the management key, such as
+    /// one that just read public information.
     pub fn disconnect(
         self,
         disposition: pcsc::Disposition,

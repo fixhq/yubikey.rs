@@ -79,6 +79,10 @@ pub use crate::{mscmap::MsContainer, msroots::MsRoots};
 
 pub use uuid::Uuid;
 
+/// What happens to the card when a [`YubiKey`] is disconnected with
+/// [`YubiKey::disconnect`]. Re-exported from the `pcsc` crate.
+pub use pcsc::Disposition;
+
 /// Object identifiers: handles to particular objects stored on a YubiKey.
 pub type ObjectId = u32;
 

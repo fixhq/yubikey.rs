@@ -1,11 +1,11 @@
 //! Print device status
 
-use crate::terminal::{STDOUT, print_cert_info};
+use crate::terminal::{STDOUT, print_attr, print_cert_info};
 use clap::Parser;
-use std::io::{self, Write};
+use std::io;
 use std::process::exit;
-use termcolor::{ColorSpec, StandardStreamLock, WriteColor};
-use yubikey::{YubiKey, piv::*};
+use termcolor::{StandardStreamLock, WriteColor};
+use yubikey::{Disposition, YubiKey, piv::*};
 
 // String to use for `None`
 const NONE_STR: &str = "<none>";
@@ -45,6 +45,11 @@ impl StatusCmd {
         for slot in SLOTS.iter().cloned() {
             print_cert_info(&mut yk, slot, &mut s).unwrap();
         }
+
+        // This command only read public information: no PIN was verified and
+        // nothing was authenticated. Leave the card as it is, so that other
+        // programs using the key are not reset.
+        let _ = yk.disconnect(Disposition::LeaveCard);
     }
 
     /// Print a status attribute
@@ -54,11 +59,6 @@ impl StatusCmd {
         name: &str,
         value: impl ToString,
     ) -> io::Result<()> {
-        stream.set_color(ColorSpec::new().set_bold(true))?;
-        write!(stream, "{:>12}:", name)?;
-        stream.reset()?;
-        writeln!(stream, " {}", value.to_string())?;
-        stream.flush()?;
-        Ok(())
+        print_attr(stream, name, value)
     }
 }

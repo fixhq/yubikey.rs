@@ -1,13 +1,13 @@
 //! List detected readers
 
-use crate::terminal::STDOUT;
+use crate::terminal::{STDOUT, printable};
 use clap::Parser;
 use std::{
     io::{self, Write},
     process::exit,
 };
 use termcolor::{ColorSpec, StandardStreamLock, WriteColor};
-use yubikey::Context;
+use yubikey::{Context, Disposition};
 
 /// The `readers` subcommand
 #[derive(Debug, Parser)]
@@ -40,7 +40,16 @@ impl ReadersCmd {
         for (i, reader) in readers_iter.enumerate() {
             let name = reader.name();
             let detail = match reader.open() {
-                Ok(yubikey) => format!("serial: {}", yubikey.serial()),
+                Ok(yubikey) => {
+                    let serial = yubikey.serial();
+
+                    // Only the serial number was read. Leave the card as it
+                    // is, so that listing readers does not reset every key
+                    // for the other programs using them.
+                    let _ = yubikey.disconnect(Disposition::LeaveCard);
+
+                    format!("serial: {serial}")
+                }
                 Err(e) => format!("not usable: {e}"),
             };
 
@@ -59,7 +68,7 @@ impl ReadersCmd {
         stream.set_color(ColorSpec::new().set_bold(true))?;
         write!(stream, "{:>3}:", index)?;
         stream.reset()?;
-        writeln!(stream, " {} ({})", name, detail)?;
+        writeln!(stream, " {} ({})", printable(name), printable(detail))?;
         stream.flush()?;
         Ok(())
     }
