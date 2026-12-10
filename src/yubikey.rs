@@ -332,9 +332,25 @@ impl YubiKey {
         })
     }
 
-    /// Begin a transaction.
+    /// Begin a transaction, making sure the PIV application is selected.
+    ///
+    /// See [`Transaction::ensure_piv_selected`] for why the selection is
+    /// checked every time.
     pub(crate) fn begin_transaction(&mut self) -> Result<Transaction<'_>> {
         // TODO(tarcieri): reconnect support
+        let txn = Transaction::new(&mut self.card)?;
+        txn.ensure_piv_selected()?;
+        Ok(txn)
+    }
+
+    /// Begin a transaction without checking which application is selected.
+    ///
+    /// Only for commands that must directly follow an earlier one, where the
+    /// extra status command sent by [`YubiKey::begin_transaction`] would break
+    /// the sequence: a signature or decryption with a PIN-always key must come
+    /// immediately after the PIN is verified, and the response to an
+    /// authentication challenge must come immediately after the challenge.
+    pub(crate) fn begin_transaction_without_reselect(&mut self) -> Result<Transaction<'_>> {
         Transaction::new(&mut self.card)
     }
 
@@ -456,7 +472,9 @@ impl YubiKey {
             });
         }
 
-        Ok(())
+        // Selecting another application is what drops the authentication; go
+        // back to PIV so the card is not left on the management application.
+        txn.select_piv_application()
     }
 
     /// Verify device PIN.
@@ -689,7 +707,8 @@ impl YubiKey {
         data[3] = 0x08;
         data[4..12].copy_from_slice(&response);
 
-        let txn = self.begin_transaction()?;
+        // Must directly follow `get_auth_challenge`.
+        let txn = self.begin_transaction_without_reselect()?;
 
         // send the response to the card and a challenge of our own.
         let status_words = Apdu::new(Ins::Authenticate)

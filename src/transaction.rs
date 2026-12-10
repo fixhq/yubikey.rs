@@ -12,7 +12,7 @@ use crate::{
     serialization::*,
     yubikey::*,
 };
-use log::{error, trace};
+use log::{error, trace, warn};
 use zeroize::Zeroizing;
 
 #[cfg(feature = "untested")]
@@ -71,6 +71,35 @@ impl<'tx> Transaction<'tx> {
             piv::APPLET_NAME,
             "failed selecting application",
         )
+    }
+
+    /// Make sure the PIV application is the one selected on the card.
+    ///
+    /// The card is opened in shared mode, so between two of our transactions
+    /// another program (an OpenPGP agent, a management tool) may have selected
+    /// a different application. Commands sent after that, including a
+    /// `VERIFY` carrying the PIN, would be handled by that other application.
+    ///
+    /// The check is a `VERIFY` with no data, which PIV answers with the PIN
+    /// status and which never uses up a PIN attempt. Any other answer means
+    /// PIV is not selected, and it is selected again. Selecting resets the
+    /// PIN and management key authentication, but the other program's own
+    /// `SELECT` already did that.
+    pub fn ensure_piv_selected(&self) -> Result<()> {
+        match self.verify_pin(&[]) {
+            // PIV answered: the PIN is verified, or it is not and tries remain
+            // (or it is blocked).
+            Ok(()) | Err(Error::WrongPin { .. }) => Ok(()),
+            // Could not talk to the card at all.
+            Err(e @ Error::PcscError { .. }) => Err(e),
+            Err(_) => {
+                warn!(
+                    "PIV application was not selected (another program may be using the card); \
+                     selecting it again"
+                );
+                self.select_piv_application()
+            }
+        }
     }
 
     /// Select application.

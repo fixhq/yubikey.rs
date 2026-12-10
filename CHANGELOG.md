@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependencies Upgraded 2026-12-09: `rsa 0.10.0` (final release) and `ecdsa 0.17.1` (`0.17.0` was yanked); all requirements now name full versions
 - MSRV is now 1.100
 - 2024 edition upgrade
+- Fix: Each PIV transaction first checks that the PIV application is still selected and selects it again if another program sharing the card has switched applications, so commands (including PIN verification) are not sent to a different application. Signing and decryption skip the check so PIN-always keys keep working. `mgm::Manager` selects the management application for every operation and reads and writes configuration in a single transaction. `YubiKey::deauthenticate` returns to the PIV application
 - Fix: `MgmKey::set_protected` reads the PIN-protected data before changing the management key and fails without changing it if that read fails (for example when the PIN is not verified), instead of overwriting the protected data with only the new key. `YubiKey::block_puk` no longer overwrites admin data it could not read
 - Fix: Reading a data object without the required authentication returns `Error::AuthenticationError` instead of `Error::GenericError`
 - Fix: Management slots (PIN, PUK, management key) no longer alias the Key Management (9d) and Retired 3 certificate objects. `piv::SLOTS` now lists the 25 key slots only, and certificate, key generation, import, attestation, signing and decryption calls return `Error::ArgumentError` for a management slot

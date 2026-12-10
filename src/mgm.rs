@@ -639,53 +639,70 @@ pub struct Manager {
 #[cfg(feature = "untested")]
 impl Manager {
     /// Open the manager applet on the YubiKey
-    pub fn new(mut client: YubiKey) -> Result<Self> {
-        Transaction::new(&mut client.card)?.select_application(
+    pub fn new(client: YubiKey) -> Result<Self> {
+        let mut manager = Self { client };
+        manager.begin_transaction()?;
+        Ok(manager)
+    }
+
+    /// Begin a transaction with the management applet selected.
+    ///
+    /// The applet is selected every time rather than once in [`Manager::new`]:
+    /// the card is shared, so another program may have selected a different
+    /// applet since the last call, and a configuration write must not be sent
+    /// to whatever happens to be selected.
+    fn begin_transaction(&mut self) -> Result<Transaction<'_>> {
+        let txn = Transaction::new(&mut self.client.card)?;
+        txn.select_application(
             APPLET_ID,
             APPLET_NAME,
-            "failed selecting YkHSM auth application",
+            "failed selecting management application",
         )?;
+        Ok(txn)
+    }
 
-        Ok(Self { client })
+    /// Read the configuration, apply `update` to it and write it back, all
+    /// within one transaction so no other program can act on the card between
+    /// the read and the write.
+    fn update_config(
+        &mut self,
+        update: impl FnOnce(&mut DeviceConfig),
+        current_lock: Option<Lock>,
+        new_lock: Option<Lock>,
+    ) -> Result<()> {
+        let version = self.client.version;
+        let mut txn = self.begin_transaction()?;
+
+        let mut info = txn.read_config()?;
+        update(&mut info.config);
+        txn.write_config(version, info.config, current_lock, new_lock)
     }
 
     /// Enable YubiHSM applet
     pub fn enable_yubihsm(&mut self) -> Result<()> {
-        let mut config = Transaction::new(&mut self.client.card)?.read_config()?;
-        config.config.usb_enabled_apps |= Capability::HSMAUTH;
-        Transaction::new(&mut self.client.card)?.write_config(
-            self.client.version,
-            config.config,
+        self.update_config(
+            |config| config.usb_enabled_apps |= Capability::HSMAUTH,
             None,
             None,
-        )?;
-        Ok(())
+        )
     }
 
     /// Enable PIV applet
     pub fn enable_piv(&mut self) -> Result<()> {
-        let mut config = Transaction::new(&mut self.client.card)?.read_config()?;
-        config.config.usb_enabled_apps |= Capability::PIV;
-        Transaction::new(&mut self.client.card)?.write_config(
-            self.client.version,
-            config.config,
+        self.update_config(
+            |config| config.usb_enabled_apps |= Capability::PIV,
             None,
             None,
-        )?;
-        Ok(())
+        )
     }
 
     /// Disable NFC interface on the device
     pub fn disable_nfc(&mut self) -> Result<()> {
-        let mut config = Transaction::new(&mut self.client.card)?.read_config()?;
-        config.config.nfc_enabled_apps = Some(Capability::empty());
-        Transaction::new(&mut self.client.card)?.write_config(
-            self.client.version,
-            config.config,
+        self.update_config(
+            |config| config.nfc_enabled_apps = Some(Capability::empty()),
             None,
             None,
-        )?;
-        Ok(())
+        )
     }
 
     /// Lock configuration of the device
@@ -694,19 +711,12 @@ impl Manager {
         current_lock: Option<Lock>,
         new_lock: Option<Lock>,
     ) -> Result<()> {
-        let config = Transaction::new(&mut self.client.card)?.read_config()?;
-        Transaction::new(&mut self.client.card)?.write_config(
-            self.client.version,
-            config.config,
-            current_lock,
-            new_lock,
-        )?;
-        Ok(())
+        self.update_config(|_config| {}, current_lock, new_lock)
     }
 
     /// Read configuration from yubikey
     pub fn read_config(&mut self) -> Result<DeviceInfo> {
-        Transaction::new(&mut self.client.card)?.read_config()
+        self.begin_transaction()?.read_config()
     }
 
     /// Return the inner [`YubiKey`]

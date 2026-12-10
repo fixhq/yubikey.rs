@@ -990,9 +990,9 @@ pub fn sign_data(
 ) -> Result<Buffer> {
     key.ensure_key_slot()?;
 
-    let txn = yubikey.begin_transaction()?;
-
     // don't attempt to reselect in crypt operations to avoid problems with PIN_ALWAYS
+    let txn = yubikey.begin_transaction_without_reselect()?;
+
     txn.authenticated_command(raw_in, algorithm, key, false)
 }
 
@@ -1006,9 +1006,9 @@ pub fn decrypt_data(
 ) -> Result<Buffer> {
     key.ensure_key_slot()?;
 
-    let txn = yubikey.begin_transaction()?;
-
     // don't attempt to reselect in crypt operations to avoid problems with PIN_ALWAYS
+    let txn = yubikey.begin_transaction_without_reselect()?;
+
     txn.authenticated_command(input, algorithm, key, true)
 }
 
