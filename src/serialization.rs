@@ -30,7 +30,16 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use crate::{Buffer, Error, ObjectId, Result, consts::CB_OBJ_TAG_MIN};
+// This module takes apart and builds the byte strings exchanged with the
+// device. It must never panic on what a device sends, so indexing and
+// unchecked arithmetic are not allowed in it: every access is a checked one.
+// (The unit tests below are exempt.)
+#![cfg_attr(
+    not(test),
+    deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)
+)]
+
+use crate::{Buffer, Error, ObjectId, Result};
 
 pub const OBJ_DISCOVERY: u32 = 0x7e;
 
@@ -43,64 +52,46 @@ pub(crate) struct Tlv<'a> {
 impl<'a> Tlv<'a> {
     /// Parses a `Tlv` from a buffer, returning the remainder of the buffer.
     pub(crate) fn parse(buffer: &'a [u8]) -> Result<(&'a [u8], Self)> {
-        if buffer.len() < CB_OBJ_TAG_MIN || !has_valid_length(&buffer[1..], buffer.len() - 1) {
-            return Err(Error::SizeError);
-        }
+        let (&tag, after_tag) = buffer.split_first().ok_or(Error::SizeError)?;
+        let (len, len_size) = decode_length(after_tag).ok_or(Error::SizeError)?;
 
-        let tag = buffer[0];
-        let mut len = 0;
-        let offset = 1 + get_length(&buffer[1..], &mut len);
-        let buffer = buffer.get(offset..).ok_or(Error::SizeError)?;
+        let (value, rest) = after_tag
+            .get(len_size..)
+            .and_then(|after_len| after_len.split_at_checked(len))
+            .ok_or(Error::SizeError)?;
 
-        if buffer.len() >= len {
-            let (value, buffer) = buffer.split_at(len);
-            Ok((buffer, Tlv { tag, value }))
-        } else {
-            Err(Error::SizeError)
-        }
+        Ok((rest, Tlv { tag, value }))
     }
 
     /// Takes a [`Buffer`] containing a single `Tlv` with the given tag, and returns a
     /// `Buffer` containing only the value part of the `Tlv`.
     pub(crate) fn parse_single(mut buffer: Buffer, tag: u8) -> Result<Buffer> {
-        if buffer.len() < CB_OBJ_TAG_MIN || !has_valid_length(&buffer[1..], buffer.len() - 1) {
-            return Err(Error::SizeError);
-        }
+        let (&actual_tag, after_tag) = buffer.split_first().ok_or(Error::SizeError)?;
+        let (len, len_size) = decode_length(after_tag).ok_or(Error::SizeError)?;
 
-        if tag != buffer[0] {
+        if actual_tag != tag {
             return Err(Error::GenericError);
         };
 
-        let mut len = 0;
-        let offset = 1 + get_length(&buffer[1..], &mut len);
+        // `len` is device-declared; make sure the value it describes lies
+        // inside the buffer before moving it to the front.
+        let start = len_size.checked_add(1).ok_or(Error::SizeError)?;
+        let end = start.checked_add(len).ok_or(Error::SizeError)?;
 
-        // `len` is device-declared; guard against a length that overshoots the
-        // buffer before `copy_within` panics (mirrors the check in `parse`).
-        let end = offset.checked_add(len).ok_or(Error::SizeError)?;
         if end > buffer.len() {
             return Err(Error::SizeError);
         }
 
-        buffer.copy_within(offset..end, 0);
+        buffer.copy_within(start..end, 0);
         buffer.truncate(len);
         Ok(buffer)
     }
 
     /// Writes a TLV to the given buffer.
     pub(crate) fn write(buffer: &mut [u8], tag: u8, value: &[u8]) -> Result<usize> {
-        if buffer.len() < CB_OBJ_TAG_MIN {
-            return Err(Error::SizeError);
-        }
-        buffer[0] = tag;
-
-        let offset = 1 + set_length(&mut buffer[1..], value.len())?;
-
-        if buffer.len() < offset + value.len() {
-            return Err(Error::SizeError);
-        }
-        buffer[offset..offset + value.len()].copy_from_slice(value);
-
-        Ok(offset + value.len())
+        let (slot, written) = value_slot(buffer, tag, value.len())?;
+        slot.copy_from_slice(value);
+        Ok(written)
     }
 
     /// Writes a TLV to the given buffer.
@@ -115,57 +106,65 @@ impl<'a> Tlv<'a> {
     where
         Gen: FnOnce(&mut [u8]) -> Result<()>,
     {
-        if buffer.len() < CB_OBJ_TAG_MIN {
-            return Err(Error::SizeError);
-        }
-        buffer[0] = tag;
-
-        let offset = 1 + set_length(&mut buffer[1..], length)?;
-
-        if buffer.len() < offset + length {
-            return Err(Error::SizeError);
-        }
-        value(&mut buffer[offset..offset + length])?;
-
-        Ok(offset + length)
+        let (slot, written) = value_slot(buffer, tag, length)?;
+        value(slot)?;
+        Ok(written)
     }
 }
 
-/// Largest length the two-byte long form (`82 xx xx`) can express.
-const LENGTH_MAX: usize = 0xffff;
-
-/// Set length
+/// Writes the tag and length of a TLV to the start of `buffer` and returns
+/// the `length` bytes that follow them, for the value to be written into,
+/// together with the size of the whole TLV.
 ///
-/// Lengths above [`LENGTH_MAX`] are refused with [`Error::SizeError`] rather
-/// than written with their upper bits dropped.
-pub(crate) fn set_length(buffer: &mut [u8], length: usize) -> Result<usize> {
-    if length > LENGTH_MAX {
-        return Err(Error::SizeError);
-    }
+/// A buffer too small for the whole TLV is [`Error::SizeError`].
+fn value_slot(buffer: &mut [u8], tag: u8, length: usize) -> Result<(&mut [u8], usize)> {
+    let (tag_byte, after_tag) = buffer.split_first_mut().ok_or(Error::SizeError)?;
+    let len_size = set_length(after_tag, length)?;
 
-    if length < 0x80 {
-        if buffer.is_empty() {
-            Err(Error::SizeError)
-        } else {
-            buffer[0] = length as u8;
-            Ok(1)
-        }
-    } else if length < 0x100 {
-        if buffer.len() < 2 {
-            Err(Error::SizeError)
-        } else {
-            buffer[0] = 0x81;
-            buffer[1] = length as u8;
-            Ok(2)
-        }
-    } else if buffer.len() < 3 {
-        Err(Error::SizeError)
+    let slot = after_tag
+        .get_mut(len_size..)
+        .and_then(|after_len| after_len.get_mut(..length))
+        .ok_or(Error::SizeError)?;
+
+    *tag_byte = tag;
+
+    let written = len_size
+        .checked_add(1)
+        .and_then(|header| header.checked_add(length))
+        .ok_or(Error::SizeError)?;
+
+    Ok((slot, written))
+}
+
+/// Writes `length` as a TLV length field to the start of `buffer` and returns
+/// the number of bytes the field takes.
+///
+/// A length that the two-byte long form (`82 xx xx`) cannot express is
+/// refused with [`Error::SizeError`] rather than written with its upper bits
+/// dropped. So is a buffer too small for the field.
+pub(crate) fn set_length(buffer: &mut [u8], length: usize) -> Result<usize> {
+    let [high, low] = u16::try_from(length)
+        .map_err(|_| Error::SizeError)?
+        .to_be_bytes();
+
+    let (short, medium, long);
+    let field: &[u8] = if high == 0 && low < 0x80 {
+        short = [low];
+        &short
+    } else if high == 0 {
+        medium = [0x81, low];
+        &medium
     } else {
-        buffer[0] = 0x82;
-        buffer[1] = ((length >> 8) & 0xff) as u8;
-        buffer[2] = (length & 0xff) as u8;
-        Ok(3)
-    }
+        long = [0x82, high, low];
+        &long
+    };
+
+    buffer
+        .get_mut(..field.len())
+        .ok_or(Error::SizeError)?
+        .copy_from_slice(field);
+
+    Ok(field.len())
 }
 
 /// Number of bytes [`set_length`] uses to encode `length`.
@@ -182,43 +181,22 @@ pub(crate) fn get_length_size(length: usize) -> usize {
     }
 }
 
-/// Parse length tag, returning the size of the length tag itself as the
-/// returned value, and setting the len parameter to the parsed length.
-pub(crate) fn get_length(buffer: &[u8], len: &mut usize) -> usize {
-    // This is not valid ASN.1 (0x80 is the indefinite length marker).
-    // See comment in key::generate for more context.
-    if buffer.is_empty() {
-        return 0;
+/// Reads a TLV length field from the start of `buffer`.
+///
+/// Returns the length it encodes and the number of bytes the field takes, or
+/// `None` if the buffer does not start with a complete length field in one of
+/// the three forms the device uses.
+///
+/// The first form reads `0x80` as a length of 128. That is not valid ASN.1,
+/// where `0x80` marks an indefinite length, but the device relies on it: see
+/// the comment on RSA keys in `piv::read_public_key`.
+pub(crate) fn decode_length(buffer: &[u8]) -> Option<(usize, usize)> {
+    match *buffer {
+        [length @ 0x00..=0x80, ..] => Some((usize::from(length), 1)),
+        [0x81, length, ..] => Some((usize::from(length), 2)),
+        [0x82, high, low, ..] => Some((usize::from(u16::from_be_bytes([high, low])), 3)),
+        _ => None,
     }
-    if buffer[0] < 0x81 {
-        *len = buffer[0] as usize;
-        1
-    } else if (buffer[0] & 0x7f) == 1 {
-        if buffer.len() < 2 {
-            return 0;
-        }
-        *len = buffer[1] as usize;
-        2
-    } else if (buffer[0] & 0x7f) == 2 {
-        if buffer.len() < 3 {
-            return 0;
-        }
-        let tmp = buffer[1] as usize;
-        *len = (tmp << 8) + buffer[2] as usize;
-        3
-    } else {
-        0
-    }
-}
-
-/// Is length valid?
-pub(crate) fn has_valid_length(buffer: &[u8], len: usize) -> bool {
-    if buffer.is_empty() {
-        return false;
-    }
-    (buffer[0] < 0x81 && len > 0)
-        || ((buffer[0] & 0x7f) == 1 && len > 1)
-        || ((buffer[0] & 0x7f == 2) && (len > 2))
 }
 
 /// Writes the object ID header (`5c <len> <id>`) for a `GET DATA` or
@@ -230,12 +208,15 @@ pub(crate) fn has_valid_length(buffer: &[u8], len: usize) -> bool {
 /// the device a request that names no object. A buffer too small for the
 /// header is [`Error::SizeError`].
 pub(crate) fn set_object(object_id: ObjectId, buffer: &mut [u8]) -> Result<usize> {
-    let id = object_id.to_be_bytes();
+    let [_, id_high, id_mid, id_low] = object_id.to_be_bytes();
 
+    let (discovery, piv_object);
     let header: &[u8] = if object_id == OBJ_DISCOVERY {
-        &[0x5c, 1, id[3]]
+        discovery = [0x5c, 1, id_low];
+        &discovery
     } else if (0x01_0000..=0xff_ffff).contains(&object_id) {
-        &[0x5c, 3, id[1], id[2], id[3]]
+        piv_object = [0x5c, 3, id_high, id_mid, id_low];
+        &piv_object
     } else {
         return Err(Error::InvalidObject);
     };
@@ -250,7 +231,7 @@ pub(crate) fn set_object(object_id: ObjectId, buffer: &mut [u8]) -> Result<usize
 
 #[cfg(test)]
 mod tests {
-    use super::{OBJ_DISCOVERY, Tlv, get_length, get_length_size, set_length, set_object};
+    use super::{OBJ_DISCOVERY, Tlv, decode_length, get_length_size, set_length, set_object};
     use crate::{Buffer, Error};
 
     #[test]
@@ -297,9 +278,31 @@ mod tests {
             let written = set_length(&mut buffer, length).expect("length fits");
             assert_eq!(written, get_length_size(length), "{length}");
 
-            let mut parsed = 0;
-            assert_eq!(get_length(&buffer[..written], &mut parsed), written);
-            assert_eq!(parsed, length);
+            assert_eq!(decode_length(&buffer[..written]), Some((length, written)));
+        }
+    }
+
+    /// The three forms the device uses, including its reading of `80` as 128,
+    /// and nothing else.
+    #[test]
+    fn length_fields_are_decoded() {
+        assert_eq!(decode_length(&[0x00]), Some((0, 1)));
+        assert_eq!(decode_length(&[0x7f, 0xaa]), Some((127, 1)));
+        assert_eq!(decode_length(&[0x80]), Some((128, 1)));
+        assert_eq!(decode_length(&[0x81, 0xff]), Some((255, 2)));
+        assert_eq!(decode_length(&[0x82, 0x01, 0x00, 0xaa]), Some((256, 3)));
+        assert_eq!(decode_length(&[0x82, 0xff, 0xff]), Some((0xffff, 3)));
+
+        // Incomplete fields and forms that are not used.
+        for field in [
+            &[][..],
+            &[0x81],
+            &[0x82],
+            &[0x82, 0x01],
+            &[0x83, 0, 0, 1],
+            &[0xff],
+        ] {
+            assert_eq!(decode_length(field), None, "{field:02x?}");
         }
     }
 

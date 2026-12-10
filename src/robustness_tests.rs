@@ -17,7 +17,7 @@ use crate::{
     consts::CB_BUF_MAX,
     metadata::{AdminData, ProtectedData},
     piv::{self, AlgorithmId, ExistingKey, SLOTS, SlotMetadata, read_public_key},
-    serialization::{Tlv, get_length, has_valid_length},
+    serialization::{Tlv, decode_length},
     transaction::{authenticate_request, replay::Replay},
 };
 
@@ -170,10 +170,10 @@ fn tlv_parsing_never_panics() {
             rest = next;
         }
 
-        let mut len = 0;
-        let size = get_length(&data, &mut len);
-        assert!(size <= 3 && size <= data.len());
-        let _ = has_valid_length(&data, data.len());
+        // A decoded length field lies inside the buffer it was read from.
+        if let Some((_length, size)) = decode_length(&data) {
+            assert!((1..=3).contains(&size) && size <= data.len());
+        }
 
         let tag = rng.byte();
         if let Ok(value) = Tlv::parse_single(Buffer::new(data.clone()), tag) {
