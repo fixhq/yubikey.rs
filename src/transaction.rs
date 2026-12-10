@@ -1,5 +1,13 @@
 //! YubiKey PC/SC transactions
 
+// The command layer handles lengths and data that come from the device, so
+// indexing and unchecked arithmetic are not allowed in it. (The unit tests
+// and the scripted card at the end of the file are exempt.)
+#![cfg_attr(
+    not(test),
+    deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)
+)]
+
 use crate::{
     Buffer, ObjectId,
     apdu::Response,
@@ -83,13 +91,15 @@ pub(crate) fn authenticate_request(
             }
         }
         AlgorithmId::EccP256 | AlgorithmId::EccP384 => {
-            let key_len = if let AlgorithmId::EccP256 = algorithm {
-                32
+            // A digest is at most the size of a field element. A peer's
+            // public key is an uncompressed point: 0x04, then two elements.
+            let (key_len, point_len) = if let AlgorithmId::EccP256 = algorithm {
+                (32, 65)
             } else {
-                48
+                (48, 97)
             };
 
-            if (!decipher && (in_len > key_len)) || (decipher && (in_len != (key_len * 2) + 1)) {
+            if (!decipher && in_len > key_len) || (decipher && in_len != point_len) {
                 return Err(Error::SizeError);
             }
         }
@@ -115,10 +125,13 @@ pub(crate) fn authenticate_request(
         _ => 0x81,
     };
 
-    // Sizes come from `get_length_size`, the same function `set_length` is
-    // built around, so the pre-computed sizes always match what gets written.
-    let inner_len = 2 + 1 + get_length_size(in_len) + in_len;
-    let total_len = 1 + get_length_size(inner_len) + inner_len;
+    // Sizes come from `tlv_size`, which uses the same thresholds as the code
+    // that writes the length fields, so they always match what gets written.
+    // The inner part is the empty `82` field (two bytes) and the data field.
+    let inner_len = tlv_size(in_len)
+        .and_then(|data_field| data_field.checked_add(2))
+        .ok_or(Error::SizeError)?;
+    let total_len = tlv_size(inner_len).ok_or(Error::SizeError)?;
 
     if total_len > CB_BUF_MAX {
         return Err(Error::SizeError);
@@ -128,9 +141,10 @@ pub(crate) fn authenticate_request(
 
     let written = Tlv::write_as(&mut request, 0x7c, inner_len, |buf| {
         let offset = Tlv::write(buf, 0x82, &[])?;
-        let data_len = Tlv::write(&mut buf[offset..], data_tag, input)?;
+        let data_field = buf.get_mut(offset..).ok_or(Error::SizeError)?;
 
-        if offset + data_len != buf.len() {
+        // The data field must fill exactly what is left of the template.
+        if Tlv::write(data_field, data_tag, input)? != data_field.len() {
             return Err(Error::SizeError);
         }
 
@@ -142,6 +156,24 @@ pub(crate) fn authenticate_request(
     }
 
     Ok(request)
+}
+
+/// Adds a piece of a response to what has been collected so far, refusing to
+/// go past `max_out` (the capacity reserved for it).
+fn append_response(out_data: &mut Vec<u8>, piece: &[u8], max_out: usize) -> Result<()> {
+    let wanted = out_data.len().checked_add(piece.len());
+
+    if wanted.is_none_or(|wanted| wanted > max_out) {
+        error!(
+            "output buffer too small: the response does not fit in {} bytes",
+            max_out
+        );
+
+        return Err(Error::SizeError);
+    }
+
+    out_data.extend_from_slice(piece);
+    Ok(())
 }
 
 /// A connection to a card.
@@ -371,7 +403,9 @@ impl<'tx> Transaction<'tx> {
         check_pin_length(pin)?;
 
         let mut data = Zeroizing::new([0xff; CB_PIN_MAX]);
-        data[..pin.len()].copy_from_slice(pin);
+        data.get_mut(..pin.len())
+            .ok_or(Error::SizeError)?
+            .copy_from_slice(pin);
 
         let response = Apdu::new(Ins::Verify)
             .params(0x00, 0x80)
@@ -416,9 +450,18 @@ impl<'tx> Transaction<'tx> {
             ChangeRefAction::UnblockPin => [0, Ins::ResetRetry.code(), 0, PIN],
         };
 
-        let mut indata = Zeroizing::new([0xff; CB_PIN_MAX * 2]);
-        indata[0..current_pin.len()].copy_from_slice(current_pin);
-        indata[CB_PIN_MAX..CB_PIN_MAX + new_pin.len()].copy_from_slice(new_pin);
+        // Two fields of `CB_PIN_MAX` bytes, each padded with 0xff.
+        let mut indata = Zeroizing::new([0xff; 2 * CB_PIN_MAX]);
+        let (current_field, new_field) = indata.split_at_mut(CB_PIN_MAX);
+
+        current_field
+            .get_mut(..current_pin.len())
+            .ok_or(Error::SizeError)?
+            .copy_from_slice(current_pin);
+        new_field
+            .get_mut(..new_pin.len())
+            .ok_or(Error::SizeError)?
+            .copy_from_slice(new_pin);
 
         let status_words = self
             .transfer_data(&templ, indata.as_ref(), 0xFF)?
@@ -515,12 +558,25 @@ impl<'tx> Transaction<'tx> {
     /// messages into smaller APDU-sized messages (using the provided APDU
     /// template to construct them), and then sending those via
     /// [`Transaction::transmit`].
-    pub fn transfer_data(&self, templ: &[u8], in_data: &[u8], max_out: usize) -> Result<Response> {
-        let mut in_offset = 0;
+    ///
+    /// `templ` is the command header: class, instruction and two parameters.
+    pub fn transfer_data(
+        &self,
+        templ: &[u8; 4],
+        in_data: &[u8],
+        max_out: usize,
+    ) -> Result<Response> {
+        /// Most data one command can carry.
+        const CHUNK: usize = 0xff;
+        /// Class byte that tells the card more pieces of this command follow.
+        const CLA_MORE_FOLLOWS: u8 = 0x10;
+
+        let [cla_last, ins, p1, p2] = *templ;
+
         // Reserve the whole output bound up front. `out_data` accumulates
         // possibly-secret response bytes (decrypted plaintext, key material read
         // back); growing it with `extend_from_slice` would reallocate and leave
-        // unwiped copies on the heap. The loop already errors out before the
+        // unwiped copies on the heap. `append_response` errors out before the
         // content can exceed `max_out`, so this capacity is never outgrown.
         // `Zeroizing` also wipes the partial buffer on the early-return abort
         // paths below, where it would otherwise be stranded unzeroized; the
@@ -528,22 +584,23 @@ impl<'tx> Transaction<'tx> {
         let mut out_data = Zeroizing::new(Vec::with_capacity(max_out));
         let mut sw;
 
-        loop {
-            let mut this_size = 0xff;
+        let mut unsent = in_data;
 
-            let cla = if in_offset + 0xff < in_data.len() {
-                0x10
-            } else {
-                this_size = in_data.len() - in_offset;
-                templ[0]
+        loop {
+            // Every piece but the last is a full chunk sent with the "more
+            // follows" class; the last carries whatever is left (possibly
+            // nothing) with the command's own class.
+            let (piece, rest, cla) = match unsent.split_at_checked(CHUNK) {
+                Some((piece, rest)) if !rest.is_empty() => (piece, rest, CLA_MORE_FOLLOWS),
+                _ => (unsent, &[][..], cla_last),
             };
 
-            trace!("going to send {} bytes in this go", this_size);
+            trace!("going to send {} bytes in this go", piece.len());
 
-            let response = Apdu::new(templ[1])
+            let response = Apdu::new(ins)
                 .cla(cla)
-                .params(templ[2], templ[3])
-                .data(&in_data[in_offset..(in_offset + this_size)])?
+                .params(p1, p2)
+                .data(piece)?
                 .transmit(self, 261)?;
 
             sw = response.status_words();
@@ -556,20 +613,10 @@ impl<'tx> Transaction<'tx> {
                 _ => return Ok(Response::new(sw, core::mem::take(&mut *out_data))),
             }
 
-            if out_data.len() + response.data().len() > max_out {
-                error!(
-                    "output buffer too small: wanted to write {}, max was {}",
-                    out_data.len() + response.data().len(),
-                    max_out
-                );
+            append_response(&mut out_data, response.data(), max_out)?;
 
-                return Err(Error::SizeError);
-            }
-
-            out_data.extend_from_slice(response.data());
-
-            in_offset += this_size;
-            if in_offset >= in_data.len() {
+            unsent = rest;
+            if unsent.is_empty() {
                 break;
             }
         }
@@ -590,17 +637,7 @@ impl<'tx> Transaction<'tx> {
                 return Err(Error::GenericError);
             }
 
-            if out_data.len() + response.data().len() > max_out {
-                error!(
-                    "output buffer too small: wanted to write {}, max was {}",
-                    out_data.len() + response.data().len(),
-                    max_out
-                );
-
-                return Err(Error::SizeError);
-            }
-
-            out_data.extend_from_slice(response.data());
+            append_response(&mut out_data, response.data(), max_out)?;
         }
 
         Ok(Response::new(sw, core::mem::take(&mut *out_data)))
@@ -612,8 +649,9 @@ impl<'tx> Transaction<'tx> {
         let templ = [0, Ins::GetData.code(), 0x3f, 0xff];
 
         let inlen = set_object(object_id, &mut indata)?;
+        let request = indata.get(..inlen).ok_or(Error::SizeError)?;
 
-        let response = self.transfer_data(&templ, &indata[..inlen], CB_BUF_MAX)?;
+        let response = self.transfer_data(&templ, request, CB_BUF_MAX)?;
 
         if !response.is_success() {
             return Err(match response.status_words() {
@@ -628,8 +666,8 @@ impl<'tx> Transaction<'tx> {
 
         if !remaining.is_empty() {
             error!(
-                "invalid length indicated in object: total len is {} but indicated length is {}",
-                tlv.value.len() + remaining.len(),
+                "invalid length indicated in object: {} bytes follow the {} the object declares",
+                remaining.len(),
                 tlv.value.len()
             );
 
@@ -652,12 +690,19 @@ impl<'tx> Transaction<'tx> {
             return Err(Error::SizeError);
         }
 
-        let mut len = set_object(object_id, &mut data[..])?;
-        len += Tlv::write(&mut data[len..], 0x53, indata)?;
+        let header_len = set_object(object_id, &mut data[..])?;
+        let object_len = Tlv::write(
+            data.get_mut(header_len..).ok_or(Error::SizeError)?,
+            0x53,
+            indata,
+        )?;
 
-        let status_words = self
-            .transfer_data(&templ, &data[..len], 255)?
-            .status_words();
+        let request = header_len
+            .checked_add(object_len)
+            .and_then(|len| data.get(..len))
+            .ok_or(Error::SizeError)?;
+
+        let status_words = self.transfer_data(&templ, request, 255)?.status_words();
 
         match status_words {
             StatusWords::Success => Ok(()),
@@ -776,6 +821,14 @@ pub(crate) mod replay {
                 command: hex(command),
                 response: hex(response),
             });
+            self
+        }
+
+        /// Like [`Replay::expect`], with the command and response as bytes.
+        pub(crate) fn expect_bytes(self, command: Vec<u8>, response: Vec<u8>) -> Self {
+            self.0
+                .borrow_mut()
+                .push_back(Step::Exact { command, response });
             self
         }
 

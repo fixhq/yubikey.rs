@@ -10,8 +10,12 @@
 
 use crate::{
     Certificate, Error, MgmKey, PinPolicy, TouchPolicy, YubiKey,
+    apdu::StatusWords,
     piv::{self, AlgorithmId, ExistingKey, SlotId},
-    transaction::replay::{OK, Replay, hex},
+    transaction::{
+        Connection,
+        replay::{OK, Replay, hex},
+    },
 };
 use cipher::{BlockCipherEncrypt, Key, KeyInit};
 
@@ -481,6 +485,157 @@ fn certificate_read_from_a_management_slot_sends_no_request() {
     assert_eq!(
         Certificate::read(&mut yubikey, SlotId::Management(piv::ManagementSlotId::Pin)).err(),
         Some(Error::ArgumentError)
+    );
+    card.assert_finished();
+}
+
+// --- Long commands and long responses ---
+
+/// `PUT DATA` header used for the transfer tests.
+const TEMPLATE: [u8; 4] = [0x00, 0xdb, 0x3f, 0xff];
+
+/// The commands `data` has to be split into: pieces of at most 255 bytes,
+/// every piece but the last with the "more follows" class (0x10).
+fn pieces(data: &[u8]) -> Vec<Vec<u8>> {
+    let chunks: Vec<&[u8]> = if data.is_empty() {
+        vec![&[]]
+    } else {
+        data.chunks(255).collect()
+    };
+
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let class = if i + 1 == chunks.len() { 0x00 } else { 0x10 };
+            let mut command = vec![class, 0xdb, 0x3f, 0xff, chunk.len() as u8];
+            command.extend_from_slice(chunk);
+            command
+        })
+        .collect()
+}
+
+fn numbered(len: usize) -> Vec<u8> {
+    (0..len).map(|i| i as u8).collect()
+}
+
+#[test]
+fn long_data_is_sent_in_pieces() {
+    // Around every boundary: nothing, one piece exactly, one byte over, ...
+    for len in [0, 1, 254, 255, 256, 509, 510, 511, 885] {
+        let data = numbered(len);
+        let expected = pieces(&data);
+        assert_eq!(expected.len(), len.div_ceil(255).max(1));
+
+        let mut card = Replay::new();
+        for command in expected {
+            card = card.expect_bytes(command, hex(OK));
+        }
+
+        let mut connection = Connection::Replay(card.clone());
+        let txn = connection.transaction().expect("transaction");
+        let response = txn.transfer_data(&TEMPLATE, &data, 255).expect("transfer");
+
+        assert!(response.is_success(), "{len} bytes");
+        card.assert_finished();
+    }
+}
+
+/// When the card refuses a piece, the rest is not sent and the refusal is
+/// what the caller gets.
+#[test]
+fn a_refused_piece_stops_the_transfer() {
+    let data = numbered(600);
+    let expected = pieces(&data);
+
+    let card = Replay::new()
+        .expect_bytes(expected[0].clone(), hex(OK))
+        .expect_bytes(expected[1].clone(), hex("6982"));
+
+    let mut connection = Connection::Replay(card.clone());
+    let txn = connection.transaction().expect("transaction");
+    let response = txn.transfer_data(&TEMPLATE, &data, 255).expect("transfer");
+
+    assert_eq!(response.status_words(), StatusWords::SecurityStatusError);
+    card.assert_finished();
+}
+
+const GET_RESPONSE: &str = "00 c0 00 00 00";
+
+/// A response too long for one reply arrives in parts, each announcing that
+/// more is waiting.
+#[test]
+fn long_response_is_collected_in_parts() {
+    let (first, second, third) = (vec![0xa1; 200], vec![0xb2; 100], vec![0xc3; 5]);
+
+    let card = Replay::new()
+        .expect_bytes(pieces(&[]).remove(0), [&first[..], &[0x61, 0x64]].concat())
+        .expect_bytes(hex(GET_RESPONSE), [&second[..], &[0x61, 0x05]].concat())
+        .expect_bytes(hex(GET_RESPONSE), [&third[..], &[0x90, 0x00]].concat());
+
+    let mut connection = Connection::Replay(card.clone());
+    let txn = connection.transaction().expect("transaction");
+    let response = txn.transfer_data(&TEMPLATE, &[], 400).expect("transfer");
+
+    assert!(response.is_success());
+    assert_eq!(response.data(), [first, second, third].concat());
+    card.assert_finished();
+}
+
+/// The caller sets how much it is prepared to receive; one byte more is an
+/// error, whether it comes in the first reply or a later part.
+#[test]
+fn response_larger_than_its_limit_is_refused() {
+    let card = Replay::new().expect_bytes(
+        pieces(&[]).remove(0),
+        [&[0u8; 11][..], &[0x90, 0x00]].concat(),
+    );
+    let mut connection = Connection::Replay(card.clone());
+    let txn = connection.transaction().expect("transaction");
+    assert_eq!(
+        txn.transfer_data(&TEMPLATE, &[], 10).err(),
+        Some(Error::SizeError)
+    );
+    card.assert_finished();
+
+    let card = Replay::new()
+        .expect_bytes(
+            pieces(&[]).remove(0),
+            [&[0u8; 10][..], &[0x61, 0x01]].concat(),
+        )
+        .expect_bytes(hex(GET_RESPONSE), hex("00 9000"));
+    let mut connection = Connection::Replay(card.clone());
+    let txn = connection.transaction().expect("transaction");
+    assert_eq!(
+        txn.transfer_data(&TEMPLATE, &[], 10).err(),
+        Some(Error::SizeError)
+    );
+    card.assert_finished();
+
+    // Exactly the limit is fine.
+    let card = Replay::new().expect_bytes(
+        pieces(&[]).remove(0),
+        [&[0u8; 10][..], &[0x90, 0x00]].concat(),
+    );
+    let mut connection = Connection::Replay(card.clone());
+    let txn = connection.transaction().expect("transaction");
+    assert!(txn.transfer_data(&TEMPLATE, &[], 10).is_ok());
+}
+
+/// A card that keeps announcing more data but sends none must not keep the
+/// loop going.
+#[test]
+fn promised_data_that_never_comes_is_an_error() {
+    let card = Replay::new()
+        .expect_bytes(pieces(&[]).remove(0), hex("aa 6110"))
+        .expect_bytes(hex(GET_RESPONSE), hex("6110"));
+
+    let mut connection = Connection::Replay(card.clone());
+    let txn = connection.transaction().expect("transaction");
+
+    assert_eq!(
+        txn.transfer_data(&TEMPLATE, &[], 400).err(),
+        Some(Error::GenericError)
     );
     card.assert_finished();
 }

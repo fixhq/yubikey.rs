@@ -181,6 +181,14 @@ pub(crate) fn get_length_size(length: usize) -> usize {
     }
 }
 
+/// Size of a whole TLV (tag, length field and value) whose value is
+/// `value_len` bytes, or `None` if that does not fit in a `usize`.
+pub(crate) fn tlv_size(value_len: usize) -> Option<usize> {
+    get_length_size(value_len)
+        .checked_add(1)?
+        .checked_add(value_len)
+}
+
 /// Reads a TLV length field from the start of `buffer`.
 ///
 /// Returns the length it encodes and the number of bytes the field takes, or
