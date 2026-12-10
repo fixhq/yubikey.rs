@@ -329,7 +329,6 @@ fn generate_self_signed_rsa_cert() {
 #[ignore]
 fn generate_rsa3072() {
     let mut yubikey = YUBIKEY.lock().unwrap();
-    let version = yubikey.version();
     let default_key = MgmKey::get_default(&yubikey).unwrap();
 
     assert!(yubikey.authenticate(&default_key).is_ok());
@@ -346,13 +345,9 @@ fn generate_rsa3072() {
         ExistingKey::Replace,
     );
 
-    match generated {
-        Ok(key) => {
-            let pubkey = key.subject_public_key;
-            assert!(pubkey.bit_len() > 3072)
-        }
-        Err(e) => assert!((version.major, version.minor) < (5, 7) && e == Error::AlgorithmError),
-    }
+    // Every supported firmware (5.7 and newer) has RSA 3072.
+    let pubkey = generated.unwrap().subject_public_key;
+    assert!(pubkey.bit_len() > 3072);
 }
 
 #[test]
@@ -474,14 +469,9 @@ fn test_read_metadata() {
     )
     .unwrap();
 
-    match piv::metadata(&mut yubikey, slot) {
-        Ok(metadata) => assert_eq!(metadata.public, Some(generated)),
-        Err(Error::NotSupported) => {
-            // Some YubiKeys don't support metadata
-            eprintln!("metadata not supported by this YubiKey");
-        }
-        Err(err) => panic!("{}", err),
-    }
+    // Every supported firmware (5.7 and newer) has slot metadata.
+    let metadata = piv::metadata(&mut yubikey, slot).unwrap();
+    assert_eq!(metadata.public, Some(generated));
 }
 
 #[test]
@@ -514,11 +504,6 @@ fn test_read_metadata_missing_key() {
         match piv::metadata(&mut yubikey, slot) {
             Ok(_) => {
                 eprintln!("Key {} exists", slot);
-            }
-            Err(Error::NotSupported) => {
-                // Some YubiKeys don't support metadata
-                eprintln!("metadata not supported by this YubiKey");
-                return;
             }
             Err(Error::NotFound) => {
                 eprintln!("Key {} doesn't exist, ok.", slot);

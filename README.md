@@ -139,16 +139,26 @@ We would appreciate any help testing this functionality and removing the
 
 ## Testing
 
-To run the full test suite, you'll need a supported YubiKey device connected
-which is in the default state (i.e. default PIN/PUK).
+Most of the library is covered by tests that need no hardware and run with a
+plain `cargo test`. They include exchanges replayed against a scripted card
+and randomized input for every parser.
 
-Tests which run live against a YubiKey device are marked as `#[ignore]` by
-default in order to pass when running in a CI environment. To run these
-tests locally, invoke the following command:
+The tests that talk to a real YubiKey are marked `#[ignore]`, so that the
+default run passes in CI. To run them you need one supported YubiKey
+(firmware 5.7 or newer) connected, in its default state: default PIN, PUK and
+management key.
+
+**They change the key.** They generate keys and write certificates in retired
+slot 1 (`82`), replacing what is there, and they change the management key
+and set it back to the default. Use a key you can afford to reset.
 
 ```shell
-cargo test -- --ignored
+cargo test --all-features -- --ignored
 ```
+
+Leave out `--all-features` to skip the tests for functionality behind the
+`untested` feature. If more than one YubiKey is attached, set
+`YUBIKEY_SERIAL` to the serial number of the one to use.
 
 This crate makes extensive use of the `log` facade to provide detailed
 information about what is happening. If you'd like to print this logging
@@ -156,25 +166,26 @@ information while running the tests, set the `RUST_LOG` environment variable
 to a relevant loglevel (e.g. `error`, `warn`, `info`, `debug`, `trace`):
 
 ```shell
-RUST_LOG=info cargo test -- --ignored
+RUST_LOG=info cargo test --all-features -- --ignored
 ```
 
-To trace every message sent to/from the card i.e. the raw
-Application Protocol Data Unit (APDU) messages, use the `trace` log level:
+The `trace` level shows every message exchanged with the card, the
+Application Protocol Data Unit (APDU) messages. Their headers are shown, but
+their data never is: it can hold a PIN, a management key or key material, so
+only its length is logged.
 
 ```text
 running 1 test
-[INFO  yubikey::yubikey] trying to connect to reader 'Yubico YubiKey OTP+FIDO+CCID'
-[INFO  yubikey::yubikey] connected to 'Yubico YubiKey OTP+FIDO+CCID' successfully
-[TRACE yubikey::apdu] >>> Apdu { cla: 0, ins: SelectApplication, p1: 4, p2: 0, data: [160, 0, 0, 3, 8] }
-[TRACE yubikey::transaction] >>> [0, 164, 4, 0, 5, 160, 0, 0, 3, 8]
-[TRACE yubikey::apdu] <<< Response { status_words: Success, data: [97, 17, 79, 6, 0, 0, 16, 0, 1, 0, 121, 7, 79, 5, 160, 0, 0, 3, 8] }
-[TRACE yubikey::apdu] >>> Apdu { cla: 0, ins: GetVersion, p1: 0, p2: 0, data: [] }
-[TRACE yubikey::transaction] >>> [0, 253, 0, 0, 0]
-[TRACE yubikey::apdu] <<< Response { status_words: Success, data: [5, 1, 2] }
-[TRACE yubikey::apdu] >>> Apdu { cla: 0, ins: GetSerial, p1: 0, p2: 0, data: [] }
-[TRACE yubikey::transaction] >>> [0, 248, 0, 0, 0]
-[TRACE yubikey::apdu] <<< Response { status_words: Success, data: [0, 115, 0, 178] }
+[INFO  yubikey::yubikey] connected to reader: Yubico YubiKey OTP+FIDO+CCID
+[TRACE yubikey::apdu] >>> Apdu { cla: 0, ins: SelectApplication, p1: 4, p2: 0, data: <5 bytes redacted> }
+[TRACE yubikey::transaction] >>> 10 byte APDU
+[TRACE yubikey::apdu] <<< Response { status_words: Success, data: <19 bytes redacted> }
+[TRACE yubikey::apdu] >>> Apdu { cla: 0, ins: GetVersion, p1: 0, p2: 0, data: <0 bytes redacted> }
+[TRACE yubikey::transaction] >>> 5 byte APDU
+[TRACE yubikey::apdu] <<< Response { status_words: Success, data: <3 bytes redacted> }
+[TRACE yubikey::apdu] >>> Apdu { cla: 0, ins: GetSerial, p1: 0, p2: 0, data: <0 bytes redacted> }
+[TRACE yubikey::transaction] >>> 5 byte APDU
+[TRACE yubikey::apdu] <<< Response { status_words: Success, data: <4 bytes redacted> }
 test connect ... ok
 ```
 

@@ -94,19 +94,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     an `MgmAlgorithmId` parameter.
     - Use `MgmKey::generate_for` if you want to generate a key using the
       preferred algorithm for a given Yubikey's firmware version.
-  - `MgmKey::from_bytes` now takes an `Option<MgmAlgorithmId>` argument, to
-    disambiguate algorithms with the same key length.
+  - `MgmKey::from_bytes` now takes an `Option<MgmAlgorithmId>` argument. With
+    3DES removed (see Fork Changes above) the key length alone identifies the
+    algorithm, so `None` works for every key.
 - `yubikey::piv`:
   - `ManagementAlgorithmId` has been renamed to `SlotAlgorithmId`, and its
     `ThreeDes` variant has been replaced by `SlotAlgorithmId::Management`
-    containing a `yubikey::MgmAlgorithmId`.
+    containing a `yubikey::MgmAlgorithmId` (AES only; a slot reporting 3DES is
+    `Error::NotSupported`).
 - Metadata command returns `Error:NotFound` instead of `Error::GenericError` when the object doesn't exist ([#558]).
 
 ### Removed
 
 - `yubikey::mgm`:
-  - `MgmKey::new` (use `MgmKey::from_bytes(_, Some(MgmAlgorithmId::ThreeDes))`
-    instead).
+  - `MgmKey::new` (use `MgmKey::from_bytes` instead; 3DES keys themselves are
+    no longer supported, see Fork Changes above).
   - `impl AsRef<[u8; DES_LEN_3DES]> for MgmKey` (use
     `impl AsRef<[u8]> for MgmKey` instead).
   - `impl Default for MgmKey` (use `MgmKey::get_default` instead).
