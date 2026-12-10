@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependencies Upgraded 2026-12-09: `rsa 0.10.0` (final release) and `ecdsa 0.17.1` (`0.17.0` was yanked); all requirements now name full versions
 - MSRV is now 1.100
 - 2024 edition upgrade
+- Fix: A PIN or PUK that is not 6 to 8 bytes is refused with `Error::SizeError` before it is sent, so it cannot use up an attempt. This applies to `YubiKey::verify_pin`, `change_pin`, `change_puk` and `unblock_pin`. An empty PIN passed to `verify_pin` no longer acts as a retries query
 - Fix: `certificate::yubikey_signer::Signer` verifies every signature the device returns against the public key it was created with, and fails if they do not match. `Certificate::generate_self_signed` therefore no longer writes a certificate that can never verify when the public key does not belong to the slot. `KeyType::VerifyingKey` must now implement `signature::Verifier`
 - Fix: `YubiKey::open` no longer returns whichever YubiKey happened to be free when another reader was in use; a busy reader is now an error, because it may hold a second YubiKey. More than one YubiKey gives the new `Error::MultipleYubiKeys` instead of a PC/SC error with no detail. Use `YubiKey::open_by_serial` to choose
 - Removed `MgmKey::set_default`, which put the publicly known default management key on a device in one call. Resetting is still possible by spelling it out: `MgmKey::get_default(&yubikey)?.set_manual(&mut yubikey, false)`

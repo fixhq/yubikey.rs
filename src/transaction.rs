@@ -17,7 +17,32 @@ use zeroize::Zeroizing;
 #[cfg(feature = "untested")]
 use crate::mgm::{DeviceConfig, DeviceInfo, Lock};
 
+/// Shortest and longest PIN or PUK the device accepts, in bytes.
+const CB_PIN_MIN: usize = 6;
 const CB_PIN_MAX: usize = 8;
+
+/// Checks that a PIN or PUK has a length the device could accept.
+///
+/// A value outside 6 to 8 bytes can never be correct, yet presenting it would
+/// still use up one of the remaining attempts, so it is refused here before
+/// anything is sent.
+fn check_pin_length(pin: &[u8]) -> Result<()> {
+    if (CB_PIN_MIN..=CB_PIN_MAX).contains(&pin.len()) {
+        Ok(())
+    } else {
+        Err(Error::SizeError)
+    }
+}
+
+/// Maps the status of a `VERIFY` command to a result.
+fn pin_status_result(status_words: StatusWords) -> Result<()> {
+    match status_words {
+        StatusWords::Success => Ok(()),
+        StatusWords::AuthBlockedError => Err(Error::WrongPin { tries: 0 }),
+        StatusWords::VerifyFailError { tries } => Err(Error::WrongPin { tries }),
+        _ => Err(Error::GenericError),
+    }
+}
 
 #[cfg(feature = "untested")]
 pub(crate) enum ChangeRefAction {
@@ -174,7 +199,7 @@ impl<'tx> Transaction<'tx> {
     /// PIN and management key authentication, but the other program's own
     /// `SELECT` already did that.
     pub fn ensure_piv_selected(&self) -> Result<()> {
-        match self.verify_pin(&[]) {
+        match self.pin_status() {
             // PIV answered: the PIN is verified, or it is not and tries remain
             // (or it is blocked).
             Ok(()) | Err(Error::WrongPin { .. }) => Ok(()),
@@ -268,31 +293,34 @@ impl<'tx> Transaction<'tx> {
     }
 
     /// Verify device PIN.
+    ///
+    /// The PIN must be 6 to 8 bytes; any other length is refused with
+    /// [`Error::SizeError`] without contacting the device.
     pub fn verify_pin(&self, pin: &[u8]) -> Result<()> {
-        if pin.len() > CB_PIN_MAX {
-            return Err(Error::SizeError);
-        }
+        check_pin_length(pin)?;
 
-        let mut query = Apdu::new(Ins::Verify);
-        query.params(0x00, 0x80);
+        let mut data = Zeroizing::new([0xff; CB_PIN_MAX]);
+        data[..pin.len()].copy_from_slice(pin);
 
-        // Empty pin means we are querying the number of retries. We set no data in this
-        // case; if we instead sent [0xff; CB_PIN_MAX] it would count as an attempt and
-        // decrease the retry counter.
-        if !pin.is_empty() {
-            let mut data = Zeroizing::new([0xff; CB_PIN_MAX]);
-            data[0..pin.len()].copy_from_slice(pin);
-            query.data(data.as_slice())?;
-        }
+        let response = Apdu::new(Ins::Verify)
+            .params(0x00, 0x80)
+            .data(data.as_slice())?
+            .transmit(self, 261)?;
 
-        let response = query.transmit(self, 261)?;
+        pin_status_result(response.status_words())
+    }
 
-        match response.status_words() {
-            StatusWords::Success => Ok(()),
-            StatusWords::AuthBlockedError => Err(Error::WrongPin { tries: 0 }),
-            StatusWords::VerifyFailError { tries } => Err(Error::WrongPin { tries }),
-            _ => Err(Error::GenericError),
-        }
+    /// Ask the device whether the PIN is verified, without presenting one.
+    ///
+    /// Returns `Ok(())` if it is, and [`Error::WrongPin`] with the remaining
+    /// attempts if it is not. A `VERIFY` with no data never uses an attempt;
+    /// sending padding instead would.
+    fn pin_status(&self) -> Result<()> {
+        let response = Apdu::new(Ins::Verify)
+            .params(0x00, 0x80)
+            .transmit(self, 261)?;
+
+        pin_status_result(response.status_words())
     }
 
     /// Change the PIN.
@@ -303,9 +331,10 @@ impl<'tx> Transaction<'tx> {
         current_pin: &[u8],
         new_pin: &[u8],
     ) -> Result<()> {
-        if current_pin.len() > CB_PIN_MAX || new_pin.len() > CB_PIN_MAX {
-            return Err(Error::SizeError);
-        }
+        // Both values are checked before anything is sent: a malformed current
+        // value would cost an attempt, and a malformed new one cannot be set.
+        check_pin_length(current_pin)?;
+        check_pin_length(new_pin)?;
 
         const PIN: u8 = 0x80;
         const PUK: u8 = 0x81;
@@ -620,8 +649,42 @@ impl<'tx> Transaction<'tx> {
 
 #[cfg(test)]
 mod tests {
-    use super::authenticate_request;
-    use crate::{Error, consts::CB_BUF_MAX, piv::AlgorithmId};
+    use super::{authenticate_request, check_pin_length, pin_status_result};
+    use crate::{Error, apdu::StatusWords, consts::CB_BUF_MAX, piv::AlgorithmId};
+
+    #[test]
+    fn pin_must_be_six_to_eight_bytes() {
+        for len in [6, 7, 8] {
+            assert_eq!(check_pin_length(&vec![b'1'; len]), Ok(()), "{len} bytes");
+        }
+
+        // Too short (including empty) or too long: refused before it can
+        // cost an attempt.
+        for len in [0, 1, 5, 9, 16] {
+            assert_eq!(
+                check_pin_length(&vec![b'1'; len]),
+                Err(Error::SizeError),
+                "{len} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_status_words_map_to_pin_results() {
+        assert_eq!(pin_status_result(StatusWords::Success), Ok(()));
+        assert_eq!(
+            pin_status_result(StatusWords::VerifyFailError { tries: 2 }),
+            Err(Error::WrongPin { tries: 2 })
+        );
+        assert_eq!(
+            pin_status_result(StatusWords::AuthBlockedError),
+            Err(Error::WrongPin { tries: 0 })
+        );
+        assert_eq!(
+            pin_status_result(StatusWords::NotSupportedError),
+            Err(Error::GenericError)
+        );
+    }
 
     /// Largest Ed25519 message that fits the device's command buffer.
     const ED25519_MAX: usize = CB_BUF_MAX - 10;

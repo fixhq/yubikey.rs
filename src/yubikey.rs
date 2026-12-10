@@ -525,6 +525,11 @@ impl YubiKey {
 
     /// Verify device PIN.
     ///
+    /// The PIN must be 6 to 8 bytes. Any other length, including an empty PIN,
+    /// is refused with [`Error::SizeError`] before anything is sent, so it
+    /// cannot use up an attempt. To read the remaining attempts, call
+    /// [`YubiKey::get_pin_retries`].
+    ///
     /// The PIN is sent to the device and not retained.
     pub fn verify_pin(&mut self, pin: &[u8]) -> Result<()> {
         let txn = self.begin_transaction()?;
