@@ -735,7 +735,7 @@ fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
 /// integer encodings add, are ignored. A component that is still longer than
 /// the algorithm allows is refused with [`Error::SizeError`].
 #[cfg(feature = "untested")]
-fn key_import_data(
+pub(crate) fn key_import_data(
     algorithm: AlgorithmId,
     params: &[&[u8]],
     pin_policy: PinPolicy,
@@ -1314,7 +1314,7 @@ impl TryFrom<u8> for Origin {
     }
 }
 
-fn read_public_key(
+pub(crate) fn read_public_key(
     algorithm: AlgorithmId,
     input: &[u8],
     skip_asn1_tag: bool,

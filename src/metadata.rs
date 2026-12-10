@@ -102,7 +102,7 @@ impl<T: MetadataType> Metadata<T> {
     }
 
     /// Parse the contents of the metadata data object.
-    fn from_object(data: Buffer) -> Result<Self> {
+    pub(crate) fn from_object(data: Buffer) -> Result<Self> {
         let parsed = Tlv::parse_single(data, T::tag())?;
 
         // Copy into a buffer pre-sized to the maximum object size so a later

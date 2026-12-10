@@ -669,31 +669,40 @@ impl YubiKey {
     /// Block PUK: permanently prevent the PIN from becoming unblocked.
     #[cfg(feature = "untested")]
     pub fn block_puk(&mut self) -> Result<()> {
+        // The PUK attempt counter can be configured as high as 255, so this
+        // many wrong attempts always blocks it. The bound also stops a card
+        // that never reports "blocked" from holding this loop forever.
+        const MAX_ATTEMPTS: usize = 256;
+
         let mut puk = [0x30, 0x42, 0x41, 0x44, 0x46, 0x30, 0x30, 0x44];
-        let mut tries_remaining: i32 = -1;
         let mut flags = [0];
+        let mut blocked = false;
 
         let txn = self.begin_transaction()?;
 
-        while tries_remaining != 0 {
-            // 2 -> change puk
-            let res = txn.change_ref(ChangeRefAction::ChangePuk, &puk, &puk);
-
-            match res {
-                Ok(()) => puk[0] += 1,
-                Err(Error::WrongPin { tries }) => {
-                    tries_remaining = tries as i32;
-                    continue;
+        for _ in 0..MAX_ATTEMPTS {
+            // Present a wrong PUK by asking to change it.
+            match txn.change_ref(ChangeRefAction::ChangePuk, &puk, &puk) {
+                // The guess was the real PUK, so nothing was used up. Guess
+                // something else.
+                Ok(()) => puk[0] = puk[0].wrapping_add(1),
+                // Depending on the firmware, a blocked PUK is reported as
+                // zero attempts left or as "locked".
+                Err(Error::WrongPin { tries: 0 }) | Err(Error::PinLocked) => {
+                    blocked = true;
+                    break;
                 }
-                Err(e) => {
-                    // depending on the firmware, tries may not be set to zero when the PUK is blocked,
-                    // instead, the return code will be PIN_LOCKED and tries will be unset
-                    if e != Error::PinLocked {
-                        return Err(e);
-                    }
-                    tries_remaining = 0;
-                }
+                Err(Error::WrongPin { .. }) => (),
+                Err(e) => return Err(e),
             }
+        }
+
+        if !blocked {
+            error!(
+                "the PUK did not block after {} wrong attempts",
+                MAX_ATTEMPTS
+            );
+            return Err(Error::GenericError);
         }
 
         // Attempt to set the "PUK blocked" flag in admin data. This is best

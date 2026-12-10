@@ -55,6 +55,8 @@ mod policy;
 pub mod reader;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod robustness_tests;
 mod serialization;
 mod transaction;
 mod yubikey;

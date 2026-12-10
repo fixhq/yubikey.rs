@@ -59,7 +59,11 @@ pub(crate) enum ChangeRefAction {
 /// signs the message itself rather than a digest, so it accepts any length up
 /// to what fits in the device's command buffer ([`CB_BUF_MAX`] including the
 /// TLV headers, which leaves 3062 bytes of message).
-fn authenticate_request(input: &[u8], algorithm: AlgorithmId, decipher: bool) -> Result<Buffer> {
+pub(crate) fn authenticate_request(
+    input: &[u8],
+    algorithm: AlgorithmId,
+    decipher: bool,
+) -> Result<Buffer> {
     let in_len = input.len();
 
     match algorithm {
@@ -730,6 +734,8 @@ pub(crate) mod replay {
         /// The response is computed from the command (for exchanges that
         /// contain random data).
         Computed(Responder),
+        /// Every remaining command is answered by this responder.
+        Forever(Responder),
     }
 
     /// Handle to the script. Clones share the same script, so a test can keep
@@ -781,8 +787,24 @@ pub(crate) mod replay {
             self
         }
 
+        /// Answer this and every later command with whatever `respond`
+        /// returns: a card that can say anything, any number of times.
+        pub(crate) fn respond_forever(
+            self,
+            respond: impl FnMut(&[u8]) -> Vec<u8> + 'static,
+        ) -> Self {
+            self.0
+                .borrow_mut()
+                .push_back(Step::Forever(Box::new(respond)));
+            self
+        }
+
         /// The card side of a transmit.
         pub(crate) fn transmit(&self, command: &[u8]) -> Vec<u8> {
+            if let Some(Step::Forever(respond)) = self.0.borrow_mut().front_mut() {
+                return respond(command);
+            }
+
             let step = self.0.borrow_mut().pop_front();
 
             match step {
@@ -798,6 +820,7 @@ pub(crate) mod replay {
                     response
                 }
                 Some(Step::Computed(mut respond)) => respond(command),
+                Some(Step::Forever(_)) => unreachable!("handled above"),
                 None => panic!(
                     "the library sent a command after the script ended: {}",
                     show(command)

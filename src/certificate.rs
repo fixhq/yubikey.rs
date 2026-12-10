@@ -244,7 +244,7 @@ pub(crate) fn read_certificate(txn: &Transaction<'_>, slot: SlotId) -> Result<Op
 ///
 /// `Ok(None)` means the object holds no certificate: it is empty, or its
 /// certificate field is.
-fn parse_certificate_object(object: Buffer) -> Result<Option<Buffer>> {
+pub(crate) fn parse_certificate_object(object: Buffer) -> Result<Option<Buffer>> {
     // An object that was deleted comes back as a zero-length value.
     let Some(&first) = object.first() else {
         return Ok(None);
@@ -273,7 +273,7 @@ fn parse_certificate_object(object: Buffer) -> Result<Option<Buffer>> {
 /// A missing or unreadable marker counts as uncompressed. That is safe: the
 /// marker only decides which error a compressed certificate gets, because
 /// compressed bytes never parse as a certificate.
-fn compression_marker(object: &[u8]) -> CertInfo {
+pub(crate) fn compression_marker(object: &[u8]) -> CertInfo {
     let Ok((mut rest, _certificate)) = Tlv::parse(object) else {
         return CertInfo::Uncompressed;
     };
@@ -295,7 +295,7 @@ fn compression_marker(object: &[u8]) -> CertInfo {
 
 /// Builds the contents of a certificate data object: the certificate, the
 /// compression marker and the (empty) error detection code.
-fn certificate_object(der: &[u8], certinfo: CertInfo) -> Result<Vec<u8>> {
+pub(crate) fn certificate_object(der: &[u8], certinfo: CertInfo) -> Result<Vec<u8>> {
     // The certificate is stored as given, so labeling it as compressed would
     // leave an object other tools cannot read.
     if certinfo == CertInfo::Gzip {
